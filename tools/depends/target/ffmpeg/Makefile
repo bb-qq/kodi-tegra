@@ -4,7 +4,8 @@ DEPS = FFMPEG-VERSION Makefile ../../download-files.include \
                       CMakeLists.txt \
                       001-ffmpeg-all-libpostproc-plugin.patch \
                       002-ffmpeg-libavutil-common-h-cpp11-constant-macros.patch \
-                      008-ffmpeg-all-pgssubdec-use-caller-colorspace.patch
+                      008-ffmpeg-all-pgssubdec-use-caller-colorspace.patch \
+                      009-ffmpeg-aarch64-h264-422-neon.patch
 
 BUILD_TYPE = Release
 ifeq ($(DEBUG_BUILD),yes)
@@ -48,6 +49,7 @@ all: .installed-$(PLATFORM)
 	cd $(PLATFORM); $(ARCHIVE_TOOL) $(ARCHIVE_TOOL_FLAGS) $(TARBALLS_LOCATION)/$(ARCHIVE)
 	cd $(PLATFORM); cp ../CMakeLists.txt ./
 	cd $(PLATFORM); cp ../001-ffmpeg-all-libpostproc-plugin.patch ../002-ffmpeg-libavutil-common-h-cpp11-constant-macros.patch ../008-ffmpeg-all-pgssubdec-use-caller-colorspace.patch ./
+	cp 009-ffmpeg-aarch64-h264-422-neon.patch $(PLATFORM)/
 	cd $(PLATFORM)/build; $(CMAKE) $(CMAKE_ARGS) ..
 	touch $@
 
