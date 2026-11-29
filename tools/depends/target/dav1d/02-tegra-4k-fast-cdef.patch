@@ -1,0 +1,157 @@
+--- a/src/cdef_apply_tmpl.c
++++ b/src/cdef_apply_tmpl.c
+@@ -118,6 +118,7 @@
+     const int have_tt = f->c->n_tc > 1;
+     const int sb128 = f->seq_hdr->sb128;
+     const int resize = f->frame_hdr->width[0] != f->frame_hdr->width[1];
++    const int skip_uv = f->cur.p.w > 1920;
+     const ptrdiff_t y_stride = PXSTRIDE(f->cur.stride[0]);
+     const ptrdiff_t uv_stride = PXSTRIDE(f->cur.stride[1]);
+ 
+@@ -149,7 +150,7 @@
+             const int cdef_idx = lflvl[sb128x].cdef_idx[sb64_idx];
+             if (cdef_idx == -1 ||
+                 (!f->frame_hdr->cdef.y_strength[cdef_idx] &&
+-                 !f->frame_hdr->cdef.uv_strength[cdef_idx]))
++                 (skip_uv || !f->frame_hdr->cdef.uv_strength[cdef_idx])))
+             {
+                 prev_flag = 0;
+                 goto next_sb;
+@@ -161,7 +162,7 @@
+                                                     noskip_row[0][0];
+ 
+             const int y_lvl = f->frame_hdr->cdef.y_strength[cdef_idx];
+-            const int uv_lvl = f->frame_hdr->cdef.uv_strength[cdef_idx];
++            const int uv_lvl = skip_uv ? 0 : f->frame_hdr->cdef.uv_strength[cdef_idx];
+             const enum Backup2x8Flags flag = !!y_lvl + (!!uv_lvl << 1);
+ 
+             const int y_pri_lvl = (y_lvl >> 2) << bitdepth_min_8;
+--- a/src/decode.c
++++ b/src/decode.c
+@@ -3665,6 +3665,11 @@
+         f->prev_segmap_ref = NULL;
+     }
+ 
++    // Skip CDEF and Loop Restoration on 4K non-reference frames
++    f->inloop_filters = c->inloop_filters;
++    if (f->cur.p.w > 1920 && f->frame_hdr->refresh_frame_flags == 0)
++        f->inloop_filters &= ~(DAV1D_INLOOPFILTER_CDEF | DAV1D_INLOOPFILTER_RESTORATION);
++
+     // update references etc.
+     const unsigned refresh_frame_flags = f->frame_hdr->refresh_frame_flags;
+     for (int i = 0; i < 8; i++) {
+--- a/src/internal.h
++++ b/src/internal.h
+@@ -241,6 +241,7 @@
+     int resize_step[2 /* y, uv */], resize_start[2 /* y, uv */];
+ 
+     const Dav1dContext *c;
++    enum Dav1dInloopFilterType inloop_filters;
+     Dav1dTileState *ts;
+     int n_ts;
+     const Dav1dDSPContext *dsp;
+--- a/src/recon_tmpl.c
++++ b/src/recon_tmpl.c
+@@ -1985,7 +1985,7 @@
+ }
+ 
+ void bytefn(dav1d_filter_sbrow_deblock_cols)(Dav1dFrameContext *const f, const int sby) {
+-    if (!(f->c->inloop_filters & DAV1D_INLOOPFILTER_DEBLOCK) ||
++    if (!(f->inloop_filters & DAV1D_INLOOPFILTER_DEBLOCK) ||
+         (!f->frame_hdr->loopfilter.level_y[0] && !f->frame_hdr->loopfilter.level_y[1]))
+     {
+         return;
+@@ -2011,12 +2011,14 @@
+         f->lf.p[2] + (y * PXSTRIDE(f->cur.stride[1]) >> ss_ver)
+     };
+     Av1Filter *mask = f->lf.mask + (sby >> !f->seq_hdr->sb128) * f->sb128w;
+-    if (f->c->inloop_filters & DAV1D_INLOOPFILTER_DEBLOCK &&
++    if (f->inloop_filters & DAV1D_INLOOPFILTER_DEBLOCK &&
+         (f->frame_hdr->loopfilter.level_y[0] || f->frame_hdr->loopfilter.level_y[1]))
+     {
+         bytefn(dav1d_loopfilter_sbrow_rows)(f, p, mask, sby);
+     }
+-    if (f->seq_hdr->cdef || f->lf.restore_planes) {
++    if ((f->seq_hdr->cdef && (f->inloop_filters & DAV1D_INLOOPFILTER_CDEF)) ||
++        (f->lf.restore_planes && (f->inloop_filters & DAV1D_INLOOPFILTER_RESTORATION)))
++    {
+         // Store loop filtered pixels required by CDEF / LR
+         bytefn(dav1d_copy_lpf)(f, p, sby);
+     }
+@@ -2024,7 +2026,7 @@
+ 
+ void bytefn(dav1d_filter_sbrow_cdef)(Dav1dTaskContext *const tc, const int sby) {
+     const Dav1dFrameContext *const f = tc->f;
+-    if (!(f->c->inloop_filters & DAV1D_INLOOPFILTER_CDEF)) return;
++    if (!(f->inloop_filters & DAV1D_INLOOPFILTER_CDEF)) return;
+     const int sbsz = f->sb_step;
+     const int y = sby * sbsz * 4;
+     const int ss_ver = f->cur.p.layout == DAV1D_PIXEL_LAYOUT_I420;
+@@ -2086,7 +2088,7 @@
+ }
+ 
+ void bytefn(dav1d_filter_sbrow_lr)(Dav1dFrameContext *const f, const int sby) {
+-    if (!(f->c->inloop_filters & DAV1D_INLOOPFILTER_RESTORATION)) return;
++    if (!(f->inloop_filters & DAV1D_INLOOPFILTER_RESTORATION)) return;
+     const int y = sby * f->sb_step * 4;
+     const int ss_ver = f->cur.p.layout == DAV1D_PIXEL_LAYOUT_I420;
+     pixel *const sr_p[3] = {
+@@ -2100,11 +2102,11 @@
+ void bytefn(dav1d_filter_sbrow)(Dav1dFrameContext *const f, const int sby) {
+     bytefn(dav1d_filter_sbrow_deblock_cols)(f, sby);
+     bytefn(dav1d_filter_sbrow_deblock_rows)(f, sby);
+-    if (f->seq_hdr->cdef)
++    if (f->seq_hdr->cdef && (f->inloop_filters & DAV1D_INLOOPFILTER_CDEF))
+         bytefn(dav1d_filter_sbrow_cdef)(f->c->tc, sby);
+     if (f->frame_hdr->width[0] != f->frame_hdr->width[1])
+         bytefn(dav1d_filter_sbrow_resize)(f, sby);
+-    if (f->lf.restore_planes)
++    if (f->lf.restore_planes && (f->inloop_filters & DAV1D_INLOOPFILTER_RESTORATION))
+         bytefn(dav1d_filter_sbrow_lr)(f, sby);
+ }
+ 
+--- a/src/thread_task.c
++++ b/src/thread_task.c
+@@ -215,9 +215,11 @@
+ {
+     const int has_deblock = f->frame_hdr->loopfilter.level_y[0] ||
+                             f->frame_hdr->loopfilter.level_y[1];
+-    const int has_cdef = f->seq_hdr->cdef;
++    const int has_cdef = f->seq_hdr->cdef &&
++                         (f->inloop_filters & DAV1D_INLOOPFILTER_CDEF);
+     const int has_resize = f->frame_hdr->width[0] != f->frame_hdr->width[1];
+-    const int has_lr = f->lf.restore_planes;
++    const int has_lr = f->lf.restore_planes &&
++                       (f->inloop_filters & DAV1D_INLOOPFILTER_RESTORATION);
+ 
+     Dav1dTask *tasks = f->task_thread.tasks;
+     const int uses_2pass = f->c->n_fc > 1;
+@@ -827,7 +829,8 @@
+                 reset_task_cur_async(ttd, t->frame_idx, c->n_fc);
+                 if (!atomic_fetch_or(&ttd->cond_signaled, 1))
+                     pthread_cond_signal(&ttd->cond);
+-            } else if (f->seq_hdr->cdef || f->lf.restore_planes) {
++            } else if ((f->seq_hdr->cdef && (f->inloop_filters & DAV1D_INLOOPFILTER_CDEF)) ||
++                       (f->lf.restore_planes && (f->inloop_filters & DAV1D_INLOOPFILTER_RESTORATION))) {
+                 atomic_fetch_or(&f->frame_thread.copy_lpf_progress[sby >> 5],
+                                 1U << (sby & 31));
+                 // CDEF needs the top buffer to be saved by lr_copy_lpf of the
+@@ -845,7 +848,7 @@
+             }
+             // fall-through
+         case DAV1D_TASK_TYPE_CDEF:
+-            if (f->seq_hdr->cdef) {
++            if (f->seq_hdr->cdef && (f->inloop_filters & DAV1D_INLOOPFILTER_CDEF)) {
+                 if (!atomic_load(&f->task_thread.error))
+                     f->bd_fn.filter_sbrow_cdef(tc, sby);
+                 reset_task_cur_async(ttd, t->frame_idx, c->n_fc);
+@@ -859,7 +862,8 @@
+                     f->bd_fn.filter_sbrow_resize(f, sby);
+             // fall-through
+         case DAV1D_TASK_TYPE_LOOP_RESTORATION:
+-            if (!atomic_load(&f->task_thread.error) && f->lf.restore_planes)
++            if (!atomic_load(&f->task_thread.error) && f->lf.restore_planes &&
++                (f->inloop_filters & DAV1D_INLOOPFILTER_RESTORATION))
+                 f->bd_fn.filter_sbrow_lr(f, sby);
+             // fall-through
+         case DAV1D_TASK_TYPE_RECONSTRUCTION_PROGRESS:

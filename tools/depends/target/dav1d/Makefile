@@ -3,6 +3,10 @@ include DAV1D-VERSION
 DEPS = Makefile DAV1D-VERSION ../../download-files.include \
                               01-win-sharedname.patch
 
+ifeq ($(OS)-$(CPU),android-arm64-v8a)
+  DEPS += 02-tegra-4k-fast-cdef.patch
+endif
+
 ifeq ($(CROSS_COMPILING), yes)
   DEPS += ../../Makefile.include
   PYTHON = $(NATIVEPREFIX)/bin/python3
@@ -66,6 +70,9 @@ all: .installed-$(PLATFORM)
 	cd $(PLATFORM); $(ARCHIVE_TOOL) $(ARCHIVE_TOOL_FLAGS) $(TARBALLS_LOCATION)/$(ARCHIVE)
 	cd $(PLATFORM); rm -rf build; mkdir -p build
 	cd $(PLATFORM); patch -p1 -i ../01-win-sharedname.patch
+ifeq ($(OS)-$(CPU),android-arm64-v8a)
+	cd $(PLATFORM); patch -p1 -i ../02-tegra-4k-fast-cdef.patch
+endif
 	cd $(PLATFORM); $(CONFIGURE) . build
 	touch $@
 
