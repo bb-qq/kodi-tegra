@@ -365,7 +365,7 @@ case $host in
     deps_dir="$use_host-$use_ndk_api-$build_type"
     platform_cppflags="-DANDROID -DPIC -D_LARGEFILE_SOURCE -D_LARGEFILE64_SOURCE -D_FILE_OFFSET_BITS=64"
     platform_cflags="-fexceptions -funwind-tables -fstack-protector-strong -no-canonical-prefixes -fPIC"
-    optimize_flags="-Os"
+    optimize_flags="-O3"
     platform_ldflags="-Wl,--exclude-libs,libgcc.a -Wl,--exclude-libs,libatomic.a -L$prefix/$deps_dir/lib/android-$use_ndk_api"
 
     case $host in
@@ -384,7 +384,7 @@ case $host in
           use_cpu="arm64-v8a"
         fi
         if test "x$use_cpu" = "xarm64-v8a"; then
-          platform_cflags="${platform_cflags} -mtune=cortex-a53"
+          platform_cflags="${platform_cflags} -mcpu=cortex-a57"
         fi
         platform_ldflags="${platform_ldflags} -Wl,-z,max-page-size=16384"
         meson_cpu="aarch64"
