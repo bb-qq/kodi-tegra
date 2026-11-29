@@ -13,6 +13,14 @@
 //
 
 #include "DVDVideoCodecAndroidMediaCodec.h"
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+#include "cores/VideoSettings.h"
+#include "cores/VideoPlayer/VideoRenderers/HwDecRender/MediaCodecVulkanVideoBuffer.h"
+#include "MediaCodecImageReader.h"
+#include "settings/lib/SettingsManager.h"
+#include "windowing/GraphicContext.h"
+#include "windowing/WinSystem.h"
+#endif
 
 #include "DVDCodecs/DVDFactoryCodec.h"
 #include "ServiceBroker.h"
@@ -39,14 +47,22 @@
 #include "platform/android/activity/XBMCApp.h"
 
 #include <array>
+#include <algorithm>
 #include <cassert>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+#include <sys/system_properties.h>
+#endif
 #include <androidjni/ByteBuffer.h>
 #include <androidjni/MediaCodec.h>
 #include <androidjni/MediaCodecBufferInfo.h>
@@ -64,6 +80,48 @@ extern "C"
 }
 
 using namespace KODI::MESSAGING;
+
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+namespace
+{
+constexpr int OUTPUT_SLOT_UNAVAILABLE = -3;
+
+std::string ReadVideoPathRequest()
+{
+  struct PropertyValue
+  {
+    std::string value;
+  } result;
+  const prop_info* property = __system_property_find("debug.koditegra.video_path");
+  if (property)
+  {
+    __system_property_read_callback(
+        property,
+        [](void* cookie, const char*, const char* value, uint32_t) {
+          static_cast<PropertyValue*>(cookie)->value = value;
+        },
+        &result);
+  }
+  return result.value;
+}
+
+void LogVulkanWallSamples(const char* name, std::vector<uint64_t> samples)
+{
+  if (samples.empty())
+    return;
+  std::sort(samples.begin(), samples.end());
+  const auto percentileMs = [&samples](double percentile) {
+    const size_t index = std::min(samples.size() - 1,
+                                   static_cast<size_t>(std::ceil(percentile * samples.size())) - 1);
+    return static_cast<double>(samples[index]) / 1.0e6;
+  };
+  CLog::Log(LOGINFO,
+            "MediaCodec Vulkan {} wall ms: n={} p50={:.3f} p95={:.3f} p99={:.3f} "
+            "(after 120-frame warmup; CPU wall; not GPU execution time)",
+            name, samples.size(), percentileMs(0.50), percentileMs(0.95), percentileMs(0.99));
+}
+} // namespace
+#endif
 
 enum MEDIACODEC_STATES
 {
@@ -340,6 +398,28 @@ std::atomic<bool> CDVDVideoCodecAndroidMediaCodec::m_InstanceGuard(false);
 
 bool CDVDVideoCodecAndroidMediaCodec::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options)
 {
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+  m_useVulkanVideoPath = false;
+  m_advancedUpscalerRequested = false;
+  m_vulkanPresetDirty.store(false, std::memory_order_relaxed);
+  m_vulkanOutputFormatState = VulkanOutputFormatState::Unknown;
+  m_videoPathRequest = ReadVideoPathRequest();
+  m_videoPathReason.clear();
+  if (!m_videoPathRequest.empty() && m_videoPathRequest != "surfacetexture" &&
+      m_videoPathRequest != "vulkan")
+  {
+    m_videoPathReason = "unknown request ignored";
+    CLog::Log(LOGWARNING, "Ignoring unknown debug.koditegra.video_path value: {}",
+              m_videoPathRequest);
+  }
+  m_releasedPreviousVideoBuffer = false;
+  m_vulkanImageAcquireWallNs.clear();
+  m_vulkanProcessSubmitWaitWallNs.clear();
+  m_vulkanTimingFrames = 0;
+  m_vulkanSlotWaitStart = {};
+  m_loggedVulkanSlotWait = false;
+  m_vulkanVideoBufferPool.reset();
+#endif
   std::vector<CJNIMediaCodecInfo> codecInfos;
   int profile(0);
   CJNIUUID uuid(0, 0);
@@ -761,6 +841,39 @@ bool CDVDVideoCodecAndroidMediaCodec::Open(CDVDStreamInfo &hints, CDVDCodecOptio
         m_needSecureDecoder ? "true" : "false", m_hints.cryptoSession->flags);
   }
 
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+  if (const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings())
+    m_advancedUpscalerRequested = settings->GetBool(CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALER);
+
+  if (m_videoPathRequest == "vulkan" || m_videoPathRequest == "surfacetexture")
+  {
+    if (m_needSecureDecoder || m_hints.cryptoSession)
+    {
+      m_videoPathReason = "secure/crypto playback guard";
+      if (m_videoPathRequest == "vulkan")
+      {
+        CLog::Log(LOGERROR,
+                  "Requested Vulkan video path rejected by secure/crypto playback guard");
+        goto FAIL;
+      }
+    }
+    else
+      m_render_surface = false;
+  }
+  else if (m_videoPathRequest.empty() && m_advancedUpscalerRequested)
+  {
+    if (IsVulkanVideoPathEligible())
+    {
+      m_render_surface = false;
+    }
+    else
+    {
+      m_videoPathReason = "advanced upscaler skipped (stream outside 8/10-bit SDR <=1080p contract)";
+      CLog::Log(LOGINFO, "CDVDVideoCodecAndroidMediaCodec::Open {}", m_videoPathReason);
+    }
+  }
+#endif
+
   m_codec = nullptr;
   codecInfos = CJNIMediaCodecList(CJNIMediaCodecList::REGULAR_CODECS).getCodecInfos();
 
@@ -927,6 +1040,15 @@ bool CDVDVideoCodecAndroidMediaCodec::Open(CDVDStreamInfo &hints, CDVDCodecOptio
   if (!ConfigureMediaCodec())
     goto FAIL;
 
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+  CLog::Log(LOGINFO,
+            "MediaCodec video path session: requested={} actual={} reason={} codec={} size={}x{}",
+            m_videoPathRequest.empty() ? "settings" : m_videoPathRequest,
+            m_render_surface ? "surface" : (m_useVulkanVideoPath ? "vulkan" : "surfacetexture"),
+            m_videoPathReason.empty() ? "none" : m_videoPathReason, m_codecname, m_hints.width,
+            m_hints.height);
+#endif
+
   if (m_codecname.starts_with("OMX.Nvidia"))
     m_invalidPTSValue = AV_NOPTS_VALUE;
   else if (m_codecname.starts_with("OMX.MTK") || m_codecname.starts_with("c2.mtk"))
@@ -939,12 +1061,35 @@ bool CDVDVideoCodecAndroidMediaCodec::Open(CDVDStreamInfo &hints, CDVDCodecOptio
   m_opened = true;
 
   m_processInfo.SetVideoDecoderName(m_formatname, true );
-  m_processInfo.SetVideoPixelFormat(m_render_surface ? "Surface" : "EGL");
+  m_processInfo.SetVideoPixelFormat(m_render_surface ? "Surface" :
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+                                    (m_useVulkanVideoPath ? "Vulkan YUV420" : "EGL")
+#else
+                                    "EGL"
+#endif
+  );
   m_processInfo.SetVideoDimensions(m_hints.width, m_hints.height);
   m_processInfo.SetVideoDeintMethod("hardware");
   m_processInfo.SetVideoDAR(m_hints.aspect);
 
-  m_videoBufferPool = std::make_shared<CMediaCodecVideoBufferPool>(m_codec);
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+  if (m_useVulkanVideoPath)
+  {
+    if (const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings())
+    {
+      if (auto* settingsManager = settings->GetSettingsManager())
+      {
+        settingsManager->RegisterCallback(this,
+                                          {CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALERPRESET,
+                                           CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALERMODE});
+        m_registeredUpscalerPresetCallback = true;
+      }
+    }
+    UpdateAdvancedUpscalerPreset();
+  }
+  else
+#endif
+    m_videoBufferPool = std::make_shared<CMediaCodecVideoBufferPool>(m_codec);
 
   UpdateFpsDuration();
 
@@ -964,6 +1109,18 @@ FAIL:
     m_jnivideoview.reset();
   }
 
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+  if (m_codec)
+  {
+    m_codec->stop();
+    xbmc_jnienv()->ExceptionClear();
+    m_codec->release();
+    xbmc_jnienv()->ExceptionClear();
+  }
+  m_vulkanVideoBufferPool.reset();
+  m_useVulkanVideoPath = false;
+  m_vulkanOutputFormatState = VulkanOutputFormatState::Unknown;
+#endif
   m_codec = nullptr;
 
   m_bitstream.reset();
@@ -998,6 +1155,28 @@ void CDVDVideoCodecAndroidMediaCodec::Dispose()
     m_codec = nullptr;
     m_state = MEDIACODEC_STATE_STOPPED;
   }
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+  if (m_registeredUpscalerPresetCallback)
+  {
+    if (const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings())
+    {
+      if (auto* settingsManager = settings->GetSettingsManager())
+        settingsManager->UnregisterCallback(this);
+    }
+    m_registeredUpscalerPresetCallback = false;
+  }
+  // Stop the MediaCodec producer before releasing its ImageReader surface.
+  // Displayed VideoBuffers retain the pool until their final CVideoBuffer release.
+  if (m_useVulkanVideoPath)
+  {
+    LogVulkanWallSamples("ImageReaderAcquire", m_vulkanImageAcquireWallNs);
+    LogVulkanWallSamples("ProcessSubmitAndFenceWait", m_vulkanProcessSubmitWaitWallNs);
+  }
+  m_vulkanVideoBufferPool.reset();
+  m_useVulkanVideoPath = false;
+  m_advancedUpscalerRequested = false;
+  m_vulkanPresetDirty.store(false, std::memory_order_relaxed);
+#endif
   ReleaseSurfaceTexture();
 
   m_InstanceGuard.exchange(false);
@@ -1037,6 +1216,10 @@ bool CDVDVideoCodecAndroidMediaCodec::AddData(const DemuxPacket &packet)
   {
     // We received a packet but already reached EOS or Error. Reset...
     Reset();
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+    if (m_useVulkanVideoPath && m_state == MEDIACODEC_STATE_ERROR)
+      return false;
+#endif
   }
 
   if (pData && iSize)
@@ -1195,6 +1378,10 @@ bool CDVDVideoCodecAndroidMediaCodec::AddData(const DemuxPacket &packet)
 
 void CDVDVideoCodecAndroidMediaCodec::Reset()
 {
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+  m_vulkanSlotWaitStart = {};
+  m_loggedVulkanSlotWait = false;
+#endif
   if (!m_opened)
     return;
 
@@ -1202,6 +1389,29 @@ void CDVDVideoCodecAndroidMediaCodec::Reset()
   {
     // now we can flush the actual MediaCodec object
     CLog::Log(LOGDEBUG, "CDVDVideoCodecAndroidMediaCodec::Reset Current state ({})", m_state);
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+    if (m_useVulkanVideoPath)
+    {
+      m_codec->flush();
+      if (xbmc_jnienv()->ExceptionCheck())
+      {
+        xbmc_jnienv()->ExceptionDescribe();
+        xbmc_jnienv()->ExceptionClear();
+        CLog::Log(LOGERROR, "MediaCodec Vulkan reset: flush failed");
+        m_state = MEDIACODEC_STATE_ERROR;
+        return;
+      }
+      if (!m_vulkanVideoBufferPool || !m_vulkanVideoBufferPool->DiscardPendingImages() ||
+          !m_vulkanVideoBufferPool->AdvanceGeneration())
+      {
+        CLog::Log(LOGERROR,
+                  "MediaCodec Vulkan reset: could not drain stale frames or advance generation");
+        m_state = MEDIACODEC_STATE_ERROR;
+        return;
+      }
+    }
+    else
+#endif
     {
       // No output buffer may be released between flush() and its invalidation
       std::unique_lock lock(m_videoBufferPool->GetCriticalSection());
@@ -1218,6 +1428,10 @@ void CDVDVideoCodecAndroidMediaCodec::Reset()
       m_videoBufferPool->InvalidateMediaCodecBuffers();
     }
 
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+    if (m_useVulkanVideoPath && m_state == MEDIACODEC_STATE_ERROR)
+      return; // Reconfigure is not safe on the existing ImageReader surface.
+#endif
     if (m_state == MEDIACODEC_STATE_ERROR)
     {
       m_codec->stop();
@@ -1279,6 +1493,9 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecAndroidMediaCodec::GetPicture(VideoPictur
   if (m_OutputDuration < m_fpsDuration || (m_codecControlFlags & DVD_CODEC_CTRL_DRAIN) != 0)
   {
     m_videobuffer.videoBuffer = pVideoPicture->videoBuffer;
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+    m_releasedPreviousVideoBuffer = false;
+#endif
 
     int retgp = GetOutputPicture();
 
@@ -1288,9 +1505,17 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecAndroidMediaCodec::GetPicture(VideoPictur
       pVideoPicture->SetParams(m_videobuffer);
       pVideoPicture->videoBuffer = m_videobuffer.videoBuffer;
 
+      int bufferId = -1;
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+      if (m_useVulkanVideoPath)
+        bufferId = static_cast<CMediaCodecVulkanVideoBuffer*>(m_videobuffer.videoBuffer)
+                       ->GetToken()
+                       .slot;
+      else
+#endif
+        bufferId = static_cast<CMediaCodecVideoBuffer*>(m_videobuffer.videoBuffer)->GetBufferId();
       CLog::Log(LOGDEBUG, LOGVIDEO,
-                "CDVDVideoCodecAndroidMediaCodec::GetPicture index: {}, pts:{:0.4f}",
-                static_cast<CMediaCodecVideoBuffer*>(m_videobuffer.videoBuffer)->GetBufferId(),
+                "CDVDVideoCodecAndroidMediaCodec::GetPicture index: {}, pts:{:0.4f}", bufferId,
                 pVideoPicture->pts);
 
       m_videobuffer.videoBuffer = nullptr;
@@ -1300,6 +1525,25 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecAndroidMediaCodec::GetPicture(VideoPictur
     else
     {
       m_videobuffer.videoBuffer = nullptr;
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+      if (m_releasedPreviousVideoBuffer)
+        pVideoPicture->videoBuffer = nullptr;
+      m_releasedPreviousVideoBuffer = false;
+      if (retgp == OUTPUT_SLOT_UNAVAILABLE &&
+          ((m_codecControlFlags & DVD_CODEC_CTRL_DRAIN) ||
+           m_state == MEDIACODEC_STATE_WAIT_ENDOFSTREAM))
+      {
+        if (std::chrono::steady_clock::now() - m_vulkanSlotWaitStart >= std::chrono::seconds(1))
+        {
+          CLog::Log(LOGWARNING, "MediaCodec Vulkan could not drain while output slots were busy");
+          m_vulkanSlotWaitStart = {};
+          m_loggedVulkanSlotWait = false;
+          return VC_ERROR;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return VC_NONE;
+      }
+#endif
       if (retgp == -1 || m_state == MEDIACODEC_STATE_WAIT_ENDOFSTREAM) // EOS
       {
         m_state = (retgp == -2) ? MEDIACODEC_STATE_ERROR : MEDIACODEC_STATE_ENDOFSTREAM;
@@ -1595,7 +1839,94 @@ bool CDVDVideoCodecAndroidMediaCodec::ConfigureMediaCodec(void)
     m_formatname += "(S)";
   }
   else
+  {
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+    const bool requestVulkan = m_videoPathRequest == "vulkan";
+    const bool requestSurfaceTexture = m_videoPathRequest == "surfacetexture";
+    const bool wantVulkan = requestVulkan || (m_videoPathRequest.empty() && m_advancedUpscalerRequested);
+    const bool eligible = IsVulkanVideoPathEligible();
+    if (requestVulkan && !eligible)
+    {
+      m_videoPathReason = "Vulkan request is outside the validated input contract";
+      CLog::Log(LOGERROR, "Requested Vulkan video path is not eligible: {}",
+                m_videoPathReason);
+      return false;
+    }
+    if (requestSurfaceTexture)
+      m_videoPathReason = "explicit SurfaceTexture request";
+    else if (requestVulkan && eligible)
+      m_videoPathReason = "explicit Vulkan request";
+    else if (wantVulkan && eligible)
+      m_videoPathReason = "advanced upscaler setting";
+    else if (m_videoPathRequest.empty())
+      m_videoPathReason = "existing settings path";
+
+    if (wantVulkan && eligible)
+    {
+      CMediaCodecVulkanProcessor::ColorParams initialColorParams{};
+      initialColorParams.bt2020 = m_hints.colorSpace == AVCOL_SPC_BT2020_NCL ||
+                                  m_hints.colorSpace == AVCOL_SPC_BT2020_CL;
+      initialColorParams.bt601 =
+          !initialColorParams.bt2020 &&
+          (m_hints.colorSpace == AVCOL_SPC_SMPTE170M || m_hints.colorSpace == AVCOL_SPC_BT470BG ||
+           (m_hints.colorSpace == AVCOL_SPC_UNSPECIFIED && m_hints.height < 720 &&
+            m_hints.width <= 720));
+      initialColorParams.fullRange = m_hints.colorRange == AVCOL_RANGE_JPEG;
+      initialColorParams.isHdr = m_hints.hdrType == StreamHdrType::HDR_TYPE_HDR10 ||
+                                 m_hints.hdrType == StreamHdrType::HDR_TYPE_HLG ||
+                                 m_hints.colorTransferCharacteristic == AVCOL_TRC_SMPTE2084 ||
+                                 m_hints.colorTransferCharacteristic == AVCOL_TRC_ARIB_STD_B67;
+
+      auto reader = std::make_shared<CMediaCodecImageReader>();
+      auto pool = std::make_shared<CMediaCodecVulkanVideoBufferPool>(
+          m_hints.width, m_hints.height, 5, reader);
+      pool->SetColorParams(initialColorParams);
+      const auto initSettings = CServiceBroker::GetSettingsComponent()->GetSettings();
+      const bool useNativePassthrough =
+          initSettings &&
+          static_cast<EADVANCEDUPSCALERPRESET>(
+              initSettings->GetInt(CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALERPRESET)) ==
+              VS_ADVANCEDUPSCALER_NATIVE;
+      std::string error;
+      if (reader->Initialize(m_hints.width, m_hints.height, 8) &&
+          pool->Initialize(error, useNativePassthrough))
+      {
+        jobject surface = pool->CreateSurface(xbmc_jnienv());
+        if (surface)
+        {
+          m_jnivideosurface = CJNISurface(jni::jhobject::fromJNI(surface));
+          xbmc_jnienv()->DeleteLocalRef(surface);
+          m_vulkanVideoBufferPool = std::move(pool);
+          m_useVulkanVideoPath = true;
+          m_formatname += "(ImageReader/Vulkan)";
+          CLog::Log(LOGINFO,
+                    "MediaCodec Vulkan path enabled for {}x{} SDR 8-bit input (bt601={} fullRange={})",
+                    m_hints.width, m_hints.height, initialColorParams.bt601,
+                    initialColorParams.fullRange);
+        }
+      }
+      if (!m_useVulkanVideoPath)
+      {
+        m_videoPathReason = "Vulkan setup failed: " + error;
+        pool.reset();
+        reader.reset();
+        if (requestVulkan)
+        {
+          CLog::Log(LOGERROR, "Requested Vulkan video path failed: {}", m_videoPathReason);
+          return false;
+        }
+        CLog::Log(LOGWARNING, "MediaCodec Vulkan setup failed; using SurfaceTexture path: {}",
+                  m_videoPathReason);
+      }
+    }
+#endif
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+    if (!m_useVulkanVideoPath)
       InitSurfaceTexture();
+#else
+    InitSurfaceTexture();
+#endif
+  }
 
   // configure and start the codec.
   // use the MediaFormat that we have setup.
@@ -1625,6 +1956,24 @@ bool CDVDVideoCodecAndroidMediaCodec::ConfigureMediaCodec(void)
 
   // There is no guarantee we'll get an INFO_OUTPUT_FORMAT_CHANGED (up to Android 4.3)
   // Configure the output with defaults
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+  if (m_useVulkanVideoPath)
+  {
+    CJNIMediaFormat outputFormat = m_codec->getOutputFormat();
+    if (xbmc_jnienv()->ExceptionCheck())
+    {
+      xbmc_jnienv()->ExceptionDescribe();
+      xbmc_jnienv()->ExceptionClear();
+      CLog::Log(LOGERROR, "MediaCodec Vulkan path could not read configured output format");
+      return false;
+    }
+    // getOutputFormat() immediately after start can still describe a provisional
+    // format (the Nvidia decoder reports BT.601 before its format-change event).
+    // Record it, but do not use it to publish frames or reject the decoder yet.
+    ConfigureOutputFormat(outputFormat, true);
+  }
+  else
+#endif
   ConfigureOutputFormat(mediaformat);
 
   return true;
@@ -1635,8 +1984,37 @@ int CDVDVideoCodecAndroidMediaCodec::GetOutputPicture(void)
   int rtn = 0;
   int64_t timeout_us = (m_state == MEDIACODEC_STATE_WAIT_ENDOFSTREAM) ? 100000 : 10000;
 
-  if (m_codecControlFlags & DVD_CODEC_CTRL_DROP)
+  const bool drop = (m_codecControlFlags & DVD_CODEC_CTRL_DROP) != 0;
+  if (drop)
     timeout_us = 0;
+
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+  const bool slotAvailable = !m_useVulkanVideoPath || !m_vulkanVideoBufferPool ||
+                             m_vulkanVideoBufferPool->HasAvailableSlot();
+  if (!slotAvailable && !drop)
+  {
+    const auto now = std::chrono::steady_clock::now();
+    if (m_vulkanSlotWaitStart == std::chrono::steady_clock::time_point{})
+      m_vulkanSlotWaitStart = now;
+    if (!m_loggedVulkanSlotWait && now - m_vulkanSlotWaitStart >= std::chrono::milliseconds(250))
+    {
+      CLog::Log(LOGINFO, "MediaCodec Vulkan output slot wait exceeded 250 ms");
+      m_loggedVulkanSlotWait = true;
+    }
+    return OUTPUT_SLOT_UNAVAILABLE;
+  }
+  if (slotAvailable)
+  {
+    if (m_loggedVulkanSlotWait)
+    {
+      const auto waitMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - m_vulkanSlotWaitStart);
+      CLog::Log(LOGINFO, "MediaCodec Vulkan output slot available after {} ms", waitMs.count());
+    }
+    m_vulkanSlotWaitStart = {};
+    m_loggedVulkanSlotWait = false;
+  }
+#endif
 
   CJNIMediaCodecBufferInfo bufferInfo;
 
@@ -1652,6 +2030,66 @@ int CDVDVideoCodecAndroidMediaCodec::GetOutputPicture(void)
 
   if (index >= 0)
   {
+    const int flags = bufferInfo.flags();
+    bool endOfStreamFrame = false;
+    if (flags & CJNIMediaCodec::BUFFER_FLAG_END_OF_STREAM)
+    {
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+      if (m_useVulkanVideoPath && bufferInfo.size() > 0)
+        endOfStreamFrame = true;
+      else
+#endif
+      {
+        CLog::Log(LOGDEBUG, "CDVDVideoCodecAndroidMediaCodec:: BUFFER_FLAG_END_OF_STREAM");
+        m_codec->releaseOutputBuffer(index, false);
+        if (xbmc_jnienv()->ExceptionCheck())
+        {
+          xbmc_jnienv()->ExceptionDescribe();
+          xbmc_jnienv()->ExceptionClear();
+          CLog::Log(
+              LOGERROR,
+              "CDVDVideoCodecAndroidMediaCodec::GetOutputPicture: releaseOutputBuffer (eof) failed");
+        }
+        m_state = MEDIACODEC_STATE_ENDOFSTREAM;
+        return -1;
+      }
+    }
+
+    if (drop)
+    {
+      m_codec->releaseOutputBuffer(index, false);
+      if (xbmc_jnienv()->ExceptionCheck())
+      {
+        xbmc_jnienv()->ExceptionDescribe();
+        xbmc_jnienv()->ExceptionClear();
+        CLog::Log(
+            LOGERROR,
+            "CDVDVideoCodecAndroidMediaCodec::GetOutputPicture: releaseOutputBuffer (drop) failed");
+        return -2;
+      }
+      return endOfStreamFrame ? -1 : 0;
+    }
+
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+    if (m_useVulkanVideoPath &&
+        m_vulkanOutputFormatState != VulkanOutputFormatState::Validated)
+    {
+      m_codec->releaseOutputBuffer(index, false);
+      if (xbmc_jnienv()->ExceptionCheck())
+      {
+        xbmc_jnienv()->ExceptionDescribe();
+        xbmc_jnienv()->ExceptionClear();
+      }
+      CLog::Log(LOGERROR,
+                "MediaCodec Vulkan rejected output buffer before validated format (state={} size={} flags={})",
+                m_vulkanOutputFormatState == VulkanOutputFormatState::Unknown ? "unknown"
+                                                                               : "rejected",
+                bufferInfo.size(), flags);
+      m_state = MEDIACODEC_STATE_ERROR;
+      return -2;
+    }
+#endif
+
     int64_t pts = bufferInfo.presentationTimeUs();
     m_videobuffer.dts = DVD_NOPTS_VALUE;
     m_videobuffer.pts = DVD_NOPTS_VALUE;
@@ -1664,42 +2102,107 @@ int CDVDVideoCodecAndroidMediaCodec::GetOutputPicture(void)
       m_lastPTS = pts;
     }
 
-    if (m_codecControlFlags & DVD_CODEC_CTRL_DROP)
-    {
-      m_codec->releaseOutputBuffer(index, false);
-      if (xbmc_jnienv()->ExceptionCheck())
-      {
-        xbmc_jnienv()->ExceptionDescribe();
-        xbmc_jnienv()->ExceptionClear();
-        CLog::Log(
-            LOGERROR,
-            "CDVDVideoCodecAndroidMediaCodec::GetOutputPicture: releaseOutputBuffer (drop) failed");
-      }
-      return -2;
-    }
-
-    int flags = bufferInfo.flags();
-    if (flags & CJNIMediaCodec::BUFFER_FLAG_END_OF_STREAM)
-    {
-      CLog::Log(LOGDEBUG, "CDVDVideoCodecAndroidMediaCodec:: BUFFER_FLAG_END_OF_STREAM");
-      m_codec->releaseOutputBuffer(index, false);
-      if (xbmc_jnienv()->ExceptionCheck())
-      {
-        xbmc_jnienv()->ExceptionDescribe();
-        xbmc_jnienv()->ExceptionClear();
-        CLog::Log(
-            LOGERROR,
-            "CDVDVideoCodecAndroidMediaCodec::GetOutputPicture: releaseOutputBuffer (eof) failed");
-      }
-      return -1;
-    }
-
     if (m_videobuffer.videoBuffer)
+    {
       m_videobuffer.videoBuffer->Release();
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+      m_releasedPreviousVideoBuffer = true;
+#endif
+      m_videobuffer.videoBuffer = nullptr;
+    }
 
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+    if (m_useVulkanVideoPath)
+    {
+      if (m_vulkanPresetDirty.exchange(false, std::memory_order_relaxed) ||
+          (m_vulkanTimingFrames > 0 && (m_vulkanTimingFrames % 30) == 0))
+        UpdateAdvancedUpscalerPreset();
+      const bool collectWallSample = m_vulkanTimingFrames >= 120;
+      ++m_vulkanTimingFrames;
+      m_codec->releaseOutputBuffer(index, true);
+      if (xbmc_jnienv()->ExceptionCheck())
+      {
+        xbmc_jnienv()->ExceptionClear();
+        CLog::Log(LOGERROR, "MediaCodec Vulkan output release failed");
+        return -2;
+      }
+
+      AImage* image = nullptr;
+      int64_t imageTimestampNs = 0;
+      const auto acquireStart = std::chrono::steady_clock::now();
+      const auto status = m_vulkanVideoBufferPool->GetReader()->AcquireNextImage(
+          &image, imageTimestampNs, std::chrono::milliseconds(50));
+      const auto acquireNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now() - acquireStart)
+                                 .count();
+      if (collectWallSample && m_vulkanImageAcquireWallNs.size() < 2048)
+        m_vulkanImageAcquireWallNs.push_back(static_cast<uint64_t>(acquireNs));
+      if (status != AMEDIA_OK || !image)
+      {
+        CLog::Log(LOGERROR, "MediaCodec Vulkan ImageReader acquire failed: {}", status);
+        m_state = MEDIACODEC_STATE_ERROR;
+        return -2;
+      }
+
+      // AImageReader timestamps are monotonic nanoseconds; MediaCodec reports
+      // presentation timestamps in microseconds. Keep the match strict and
+      // reject reordered/mismatched output instead of publishing the wrong frame.
+      const int64_t expectedTimestampNs = pts == AV_NOPTS_VALUE ? -1 : pts * 1000;
+      if (expectedTimestampNs < 0 || std::llabs(imageTimestampNs - expectedTimestampNs) > 2'000'000)
+      {
+        AImage_delete(image);
+        CLog::Log(LOGERROR, "MediaCodec Vulkan PTS mismatch: codec={}ns image={}ns",
+                  expectedTimestampNs, imageTimestampNs);
+        m_state = MEDIACODEC_STATE_ERROR;
+        return -2;
+      }
+
+      auto* vulkanBuffer = static_cast<CMediaCodecVulkanVideoBuffer*>(
+          m_vulkanVideoBufferPool->Get());
+      if (!vulkanBuffer)
+      {
+        AImage_delete(image);
+        CLog::Log(LOGERROR, "MediaCodec Vulkan output ring is exhausted");
+        m_state = MEDIACODEC_STATE_ERROR;
+        return -2;
+      }
+
+      std::string processError;
+      const auto processStart = std::chrono::steady_clock::now();
+      const auto processResult = m_vulkanVideoBufferPool->Process(*vulkanBuffer, image, processError);
+      const auto processNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now() - processStart)
+                                 .count();
+      if (collectWallSample && m_vulkanProcessSubmitWaitWallNs.size() < 2048)
+        m_vulkanProcessSubmitWaitWallNs.push_back(static_cast<uint64_t>(processNs));
+      if (processResult != CMediaCodecVulkanProcessor::ProcessResult::InputRetained &&
+          processResult != CMediaCodecVulkanProcessor::ProcessResult::CompleteAsync)
+        AImage_delete(image);
+      if (processResult != CMediaCodecVulkanProcessor::ProcessResult::Complete &&
+          processResult != CMediaCodecVulkanProcessor::ProcessResult::CompleteAsync)
+      {
+        vulkanBuffer->Release();
+        CLog::Log(LOGERROR, "MediaCodec Vulkan frame processing failed: {}", processError);
+        m_state = MEDIACODEC_STATE_ERROR;
+        return -2;
+      }
+      m_videobuffer.videoBuffer = vulkanBuffer;
+      const int curEffContent = m_vulkanVideoBufferPool->GetEffectiveContentMode();
+      if (curEffContent != m_lastVulkanEffectiveContentMode)
+      {
+        m_lastVulkanEffectiveContentMode = curEffContent;
+        UpdateAdvancedUpscalerPreset();
+      }
+    }
+    else
+#endif
+    {
     m_videobuffer.videoBuffer = m_videoBufferPool->Get();
     static_cast<CMediaCodecVideoBuffer*>(m_videobuffer.videoBuffer)->Set(index, m_textureId,  m_surfaceTexture, m_frameAvailable, m_jnivideoview);
+    }
 
+    if (endOfStreamFrame)
+      m_state = MEDIACODEC_STATE_ENDOFSTREAM;
     rtn = 1;
   }
   else if (index == CJNIMediaCodec::INFO_OUTPUT_FORMAT_CHANGED)
@@ -1710,9 +2213,28 @@ int CDVDVideoCodecAndroidMediaCodec::GetOutputPicture(void)
       xbmc_jnienv()->ExceptionDescribe();
       xbmc_jnienv()->ExceptionClear();
       CLog::Log(LOGERROR, "CDVDVideoCodecAndroidMediaCodec::GetOutputPicture(INFO_OUTPUT_FORMAT_CHANGED) ExceptionCheck: getOutputBuffers");
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+      if (m_useVulkanVideoPath)
+      {
+        m_vulkanOutputFormatState = VulkanOutputFormatState::Rejected;
+        m_state = MEDIACODEC_STATE_ERROR;
+        return -2;
+      }
+#endif
     }
     else
+    {
       ConfigureOutputFormat(mediaformat);
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+      if (m_useVulkanVideoPath &&
+          m_vulkanOutputFormatState != VulkanOutputFormatState::Validated)
+      {
+        CLog::Log(LOGERROR, "MediaCodec output format changed outside Vulkan YUV path contract");
+        m_state = MEDIACODEC_STATE_ERROR;
+        return -2;
+      }
+#endif
+    }
   }
   else if (index == CJNIMediaCodec::INFO_TRY_AGAIN_LATER ||
            index == CJNIMediaCodec::INFO_OUTPUT_BUFFERS_CHANGED)
@@ -1731,7 +2253,8 @@ int CDVDVideoCodecAndroidMediaCodec::GetOutputPicture(void)
   return rtn;
 }
 
-void CDVDVideoCodecAndroidMediaCodec::ConfigureOutputFormat(CJNIMediaFormat& mediaformat)
+void CDVDVideoCodecAndroidMediaCodec::ConfigureOutputFormat(CJNIMediaFormat& mediaformat,
+                                                            bool provisional)
 {
   int width       = 0;
   int height      = 0;
@@ -1775,6 +2298,130 @@ void CDVDVideoCodecAndroidMediaCodec::ConfigureOutputFormat(CJNIMediaFormat& med
     disp_width = mediaformat.getInteger("display-width");
   if (mediaformat.containsKey("display-height"))
     disp_height = mediaformat.getInteger("display-height");
+
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+  if (m_useVulkanVideoPath)
+  {
+    constexpr int colorStandardUnspecified = 0;
+    constexpr int colorStandardBt601Pal = 2;
+    constexpr int colorStandardBt601Ntsc = 4;
+    constexpr int colorRangeUnspecified = 0;
+    constexpr int colorTransferUnspecified = 0;
+
+    const bool standardPresent = mediaformat.containsKey(CJNIMediaFormat::KEY_COLOR_STANDARD);
+    const bool rangePresent = mediaformat.containsKey(CJNIMediaFormat::KEY_COLOR_RANGE);
+    const bool transferPresent = mediaformat.containsKey(CJNIMediaFormat::KEY_COLOR_TRANSFER);
+    const int standard = standardPresent
+                             ? mediaformat.getInteger(CJNIMediaFormat::KEY_COLOR_STANDARD)
+                             : -1;
+    const int range = rangePresent ? mediaformat.getInteger(CJNIMediaFormat::KEY_COLOR_RANGE) : -1;
+    const int transfer = transferPresent
+                             ? mediaformat.getInteger(CJNIMediaFormat::KEY_COLOR_TRANSFER)
+                             : -1;
+
+    const bool is4kNative = (m_hints.width > 1920 || m_hints.height > 1080);
+    CMediaCodecVulkanProcessor::ColorParams colorParams{};
+    bool standardOk = false;
+    if (standardPresent && standard != colorStandardUnspecified)
+    {
+      standardOk = standard == CJNIMediaFormat::COLOR_STANDARD_BT709 ||
+                   standard == colorStandardBt601Pal || standard == colorStandardBt601Ntsc ||
+                   (is4kNative && standard == CJNIMediaFormat::COLOR_STANDARD_BT2020);
+      colorParams.bt2020 = (standard == CJNIMediaFormat::COLOR_STANDARD_BT2020);
+      colorParams.bt601 =
+          standard == colorStandardBt601Pal || standard == colorStandardBt601Ntsc;
+    }
+    else
+    {
+      standardOk = m_hints.colorSpace == AVCOL_SPC_BT709 ||
+                   m_hints.colorSpace == AVCOL_SPC_SMPTE170M ||
+                   m_hints.colorSpace == AVCOL_SPC_BT470BG ||
+                   m_hints.colorSpace == AVCOL_SPC_UNSPECIFIED ||
+                   (is4kNative && (m_hints.colorSpace == AVCOL_SPC_BT2020_NCL ||
+                                   m_hints.colorSpace == AVCOL_SPC_BT2020_CL));
+      colorParams.bt2020 = m_hints.colorSpace == AVCOL_SPC_BT2020_NCL ||
+                           m_hints.colorSpace == AVCOL_SPC_BT2020_CL;
+      colorParams.bt601 =
+          !colorParams.bt2020 &&
+          (m_hints.colorSpace == AVCOL_SPC_SMPTE170M || m_hints.colorSpace == AVCOL_SPC_BT470BG ||
+           (m_hints.colorSpace == AVCOL_SPC_UNSPECIFIED && m_hints.height < 720 &&
+            m_hints.width <= 720));
+    }
+
+    bool rangeOk = false;
+    if (rangePresent && range != colorRangeUnspecified)
+    {
+      rangeOk = range == CJNIMediaFormat::COLOR_RANGE_LIMITED ||
+                range == CJNIMediaFormat::COLOR_RANGE_FULL;
+      colorParams.fullRange = range == CJNIMediaFormat::COLOR_RANGE_FULL;
+    }
+    else
+    {
+      rangeOk = m_hints.colorRange == AVCOL_RANGE_MPEG ||
+                m_hints.colorRange == AVCOL_RANGE_JPEG ||
+                m_hints.colorRange == AVCOL_RANGE_UNSPECIFIED;
+      colorParams.fullRange = m_hints.colorRange == AVCOL_RANGE_JPEG;
+    }
+
+    bool transferOk = false;
+    if (transferPresent && transfer != colorTransferUnspecified)
+    {
+      transferOk = transfer == CJNIMediaFormat::COLOR_TRANSFER_SDR_VIDEO ||
+                   (is4kNative && (transfer == CJNIMediaFormat::COLOR_TRANSFER_ST2084 ||
+                                   transfer == CJNIMediaFormat::COLOR_TRANSFER_HLG));
+      colorParams.isHdr = transfer == CJNIMediaFormat::COLOR_TRANSFER_ST2084 ||
+                          transfer == CJNIMediaFormat::COLOR_TRANSFER_HLG;
+    }
+    else
+    {
+      transferOk = m_hints.colorTransferCharacteristic == AVCOL_TRC_BT709 ||
+                   m_hints.colorTransferCharacteristic == AVCOL_TRC_SMPTE170M ||
+                   m_hints.colorTransferCharacteristic == AVCOL_TRC_UNSPECIFIED ||
+                   (is4kNative &&
+                    (m_hints.colorTransferCharacteristic == AVCOL_TRC_SMPTE2084 ||
+                     m_hints.colorTransferCharacteristic == AVCOL_TRC_ARIB_STD_B67));
+      colorParams.isHdr = m_hints.hdrType == StreamHdrType::HDR_TYPE_HDR10 ||
+                          m_hints.hdrType == StreamHdrType::HDR_TYPE_HLG ||
+                          m_hints.colorTransferCharacteristic == AVCOL_TRC_SMPTE2084 ||
+                          m_hints.colorTransferCharacteristic == AVCOL_TRC_ARIB_STD_B67;
+    }
+
+    const bool colorsMatch = standardOk && rangeOk && transferOk;
+    const int effectiveCropRight = crop_right != 0 ? crop_right : width - 1;
+    const int effectiveCropBottom = crop_bottom != 0 ? crop_bottom : height - 1;
+    const int effectiveWidth = effectiveCropRight + 1 - crop_left;
+    const int effectiveHeight = effectiveCropBottom + 1 - crop_top;
+    const int maxW = is4kNative ? 4096 : 1920;
+    const int maxH = is4kNative ? 2160 : 1080;
+    const bool fullFrame = crop_left == 0 && crop_top == 0 &&
+                           effectiveWidth == m_hints.width && effectiveHeight == m_hints.height &&
+                           effectiveWidth <= maxW && effectiveHeight <= maxH;
+    const bool contractMatches = colorsMatch && fullFrame && !m_hints.interlaced &&
+                                 (m_hints.bitdepth == 8 || m_hints.bitdepth == 10);
+    if (contractMatches && m_vulkanVideoBufferPool)
+      m_vulkanVideoBufferPool->SetColorParams(colorParams);
+
+    if (!provisional)
+      m_vulkanOutputFormatState = contractMatches ? VulkanOutputFormatState::Validated
+                                                 : VulkanOutputFormatState::Rejected;
+
+    CLog::Log(provisional ? LOGWARNING : (contractMatches ? LOGINFO : LOGERROR),
+              "MediaCodec Vulkan output format phase={} state={} size={}x{} crop={},{},{},{} "
+              "effective={}x{} colorFormat={} standard={}/{} range={}/{} transfer={}/{} "
+              "bt601={} fullRange={} fullFrame={} match={}",
+              provisional ? "initial-provisional" : "format-change",
+              provisional ? (m_vulkanOutputFormatState == VulkanOutputFormatState::Validated
+                                 ? "validated-retained"
+                                 : (m_vulkanOutputFormatState == VulkanOutputFormatState::Rejected
+                                        ? "rejected-retained"
+                                        : "unknown"))
+                          : (contractMatches ? "validated" : "rejected"),
+              width, height, crop_left, crop_top, crop_right, crop_bottom, effectiveWidth,
+              effectiveHeight, color_format, standardPresent, standard, rangePresent, range,
+              transferPresent, transfer, colorParams.bt601, colorParams.fullRange, fullFrame,
+              contractMatches);
+  }
+#endif
 
   if (!crop_right)
     crop_right = width-1;
@@ -1907,10 +2554,182 @@ void CDVDVideoCodecAndroidMediaCodec::UpdateFpsDuration()
 
   m_processInfo.SetVideoFps(static_cast<float>(m_hints.fpsrate) / m_hints.fpsscale);
 
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+  if (m_useVulkanVideoPath)
+    UpdateAdvancedUpscalerPreset();
+#endif
+
   CLog::Log(LOGDEBUG,
             "CDVDVideoCodecAndroidMediaCodec::UpdateFpsDuration fpsRate:{} fpsscale:{}, fpsDur:{}",
             m_hints.fpsrate, m_hints.fpsscale, m_fpsDuration);
 }
+
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+bool CDVDVideoCodecAndroidMediaCodec::IsVulkanVideoPathEligible() const
+{
+  // Dolby Vision requires NVIDIA's dedicated Surface decoder path to preserve RPU/EL.
+  if (m_hints.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION || m_mime == "video/dolby-vision")
+    return false;
+
+  const bool is4kNative = (m_hints.width > 1920 || m_hints.height > 1080);
+  const bool supportedColorSpace =
+      m_hints.colorSpace == AVCOL_SPC_BT709 || m_hints.colorSpace == AVCOL_SPC_SMPTE170M ||
+      m_hints.colorSpace == AVCOL_SPC_BT470BG || m_hints.colorSpace == AVCOL_SPC_UNSPECIFIED ||
+      (is4kNative && (m_hints.colorSpace == AVCOL_SPC_BT2020_NCL ||
+                      m_hints.colorSpace == AVCOL_SPC_BT2020_CL));
+  const bool supportedColorRange = m_hints.colorRange == AVCOL_RANGE_MPEG ||
+                                   m_hints.colorRange == AVCOL_RANGE_JPEG ||
+                                   m_hints.colorRange == AVCOL_RANGE_UNSPECIFIED;
+  const bool supportedTransfer =
+      m_hints.colorTransferCharacteristic == AVCOL_TRC_BT709 ||
+      m_hints.colorTransferCharacteristic == AVCOL_TRC_SMPTE170M ||
+      m_hints.colorTransferCharacteristic == AVCOL_TRC_UNSPECIFIED ||
+      (is4kNative && (m_hints.colorTransferCharacteristic == AVCOL_TRC_SMPTE2084 ||
+                      m_hints.colorTransferCharacteristic == AVCOL_TRC_ARIB_STD_B67));
+  const bool supportedHdr =
+      is4kNative ? (m_hints.hdrType == StreamHdrType::HDR_TYPE_NONE ||
+                    m_hints.hdrType == StreamHdrType::HDR_TYPE_HDR10 ||
+                    m_hints.hdrType == StreamHdrType::HDR_TYPE_HLG)
+                 : (m_hints.hdrType == StreamHdrType::HDR_TYPE_NONE &&
+                    !m_hints.masteringMetadata && !m_hints.contentLightMetadata);
+
+  if (auto* winSystem = CServiceBroker::GetWinSystem())
+  {
+    std::unique_lock<CCriticalSection> lock(winSystem->GetGfxContext());
+    const RESOLUTION_INFO res = winSystem->GetGfxContext().GetResInfo();
+    lock.unlock();
+    if (res.iScreenWidth > 0 && res.iScreenHeight > 0)
+    {
+      const bool displayTooSmall =
+          is4kNative ? (res.iScreenWidth < m_hints.width || res.iScreenHeight < m_hints.height)
+                     : (res.iScreenWidth <= m_hints.width || res.iScreenHeight <= m_hints.height);
+      if (displayTooSmall)
+      {
+        CLog::Log(LOGINFO,
+                  "CDVDVideoCodecAndroidMediaCodec: bypassing Vulkan path because display "
+                  "output ({}x{}) is too small for video ({}x{})",
+                  res.iScreenWidth, res.iScreenHeight, m_hints.width, m_hints.height);
+        return false;
+      }
+    }
+  }
+  const int maxW = is4kNative ? 4096 : 1920;
+  const int maxH = is4kNative ? 2160 : 1080;
+  return !m_needSecureDecoder && !m_hints.cryptoSession && m_hints.width >= 64 &&
+         m_hints.width <= maxW && m_hints.height >= 64 && m_hints.height <= maxH &&
+         (m_hints.width & 1) == 0 && (m_hints.height & 1) == 0 && !m_hints.interlaced &&
+         (m_hints.bitdepth == 8 || m_hints.bitdepth == 10) && m_hints.orientation == 0 &&
+         supportedColorRange && supportedColorSpace && supportedTransfer && supportedHdr;
+}
+
+void CDVDVideoCodecAndroidMediaCodec::UpdateAdvancedUpscalerPreset()
+{
+  if (!m_useVulkanVideoPath || !m_vulkanVideoBufferPool)
+    return;
+
+  float fps = 0.0f;
+  if (m_hints.fpsrate > 0 && m_hints.fpsscale > 0)
+    fps = static_cast<float>(m_hints.fpsrate) / static_cast<float>(m_hints.fpsscale);
+  else
+    fps = m_processInfo.GetVideoFps();
+
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  const auto rawPreset = static_cast<EADVANCEDUPSCALERPRESET>(
+      settings ? settings->GetInt(CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALERPRESET)
+               : VS_ADVANCEDUPSCALER_AUTO);
+  const EADVANCEDUPSCALERPRESET effectivePreset = ResolveAdvancedUpscalerPreset(rawPreset, fps);
+  int qualityTier = 0;
+  const char* effectiveName = "Normal";
+  if (effectivePreset == VS_ADVANCEDUPSCALER_EXTRA_HIGH)
+  {
+    qualityTier = 2;
+    effectiveName = "Extra High";
+  }
+  else if (effectivePreset == VS_ADVANCEDUPSCALER_HIGH)
+  {
+    qualityTier = 1;
+    effectiveName = "High";
+  }
+  m_vulkanVideoBufferPool->SetQualityTier(qualityTier);
+
+  const auto rawMode = static_cast<EADVANCEDUPSCALERMODE>(
+      settings ? settings->GetInt(CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALERMODE)
+               : VS_ADVANCEDUPSCALERMODE_AUTO);
+  m_vulkanVideoBufferPool->SetContentMode(static_cast<int>(rawMode));
+  const int effContent = m_vulkanVideoBufferPool->GetEffectiveContentMode();
+  m_lastVulkanEffectiveContentMode = effContent;
+  const char* contentName = (effContent == VS_ADVANCEDUPSCALERMODE_MOVIE) ? "Live-Action" : "Anime";
+
+  const float gpuMs = m_vulkanVideoBufferPool->GetLastGpuTimeMs();
+  const bool safe1P = m_vulkanVideoBufferPool->IsAutoSafe1PassActive();
+  std::string gpuTag;
+  if (gpuMs > 0.05f)
+  {
+    char buf[32]{};
+    std::snprintf(buf, sizeof(buf), " [%.1f ms]", static_cast<double>(gpuMs));
+    gpuTag = buf;
+  }
+
+  if (rawPreset == VS_ADVANCEDUPSCALER_NATIVE)
+  {
+    const char* hdrLabel =
+        (m_hints.hdrType == StreamHdrType::HDR_TYPE_HDR10 ||
+         m_hints.colorTransferCharacteristic == AVCOL_TRC_SMPTE2084)
+            ? "HDR10"
+            : ((m_hints.hdrType == StreamHdrType::HDR_TYPE_HLG ||
+                m_hints.colorTransferCharacteristic == AVCOL_TRC_ARIB_STD_B67)
+                   ? "HLG"
+                   : "SDR");
+    m_processInfo.SetVideoPixelFormat(std::string("Vulkan Native (") + hdrLabel + " 10-bit)" +
+                                      gpuTag);
+    return;
+  }
+
+  if (m_hints.width > 1920 || m_hints.height > 1080)
+  {
+    const char* hdrLabel =
+        (m_hints.hdrType == StreamHdrType::HDR_TYPE_HDR10 ||
+         m_hints.colorTransferCharacteristic == AVCOL_TRC_SMPTE2084)
+            ? "HDR10"
+            : ((m_hints.hdrType == StreamHdrType::HDR_TYPE_HLG ||
+                m_hints.colorTransferCharacteristic == AVCOL_TRC_ARIB_STD_B67)
+                   ? "HLG"
+                   : "SDR");
+    m_processInfo.SetVideoPixelFormat(std::string("Vulkan 4K Clean (") + hdrLabel + " 10-bit)" +
+                                      gpuTag);
+    return;
+  }
+
+  std::string pixFormat = "Vulkan Upscaler: ";
+  if (rawPreset == VS_ADVANCEDUPSCALER_AUTO)
+    pixFormat += std::string("Auto (") + effectiveName + ")";
+  else
+    pixFormat += effectiveName;
+  if (safe1P)
+    pixFormat += " (Safe 1P)";
+  pixFormat += " / ";
+  if (rawMode == VS_ADVANCEDUPSCALERMODE_AUTO)
+    pixFormat += std::string("Auto (") + contentName + ")";
+  else
+    pixFormat += contentName;
+  pixFormat += " 10-bit" + gpuTag;
+  m_processInfo.SetVideoPixelFormat(pixFormat);
+
+  CLog::Log(LOGINFO,
+            "CDVDVideoCodecAndroidMediaCodec: Advanced upscaler preset raw={} effective={} mode={}({}) fps={:.3f}",
+            static_cast<int>(rawPreset), effectiveName, static_cast<int>(rawMode), contentName, fps);
+}
+
+void CDVDVideoCodecAndroidMediaCodec::OnSettingChanged(
+    const std::shared_ptr<const CSetting>& setting)
+{
+  if (!setting)
+    return;
+  if (setting->GetId() == CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALERPRESET ||
+      setting->GetId() == CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALERMODE)
+    m_vulkanPresetDirty.store(true, std::memory_order_relaxed);
+}
+#endif
 
 void CDVDVideoCodecAndroidMediaCodec::surfaceChanged(CJNISurfaceHolder holder, int format, int width, int height)
 {

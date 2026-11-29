@@ -25263,7 +25263,89 @@ msgctxt "#39219"
 msgid "Use the system Dolby Vision extensions to correctly display Dolby Vision profile 5, 7 (excludes FEL reconstruction), 8 and 10 video."
 msgstr ""
 
-#empty strings from id 39220 to 39899
+#. Title of the setting that enables the advanced shader upscaler
+#: system/settings/settings.xml
+#: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+msgctxt "#39220"
+msgid "Advanced upscaler"
+msgstr ""
+
+#. Help text for setting "Advanced upscaler" of label #39220
+#: system/settings/settings.xml
+#: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+msgctxt "#39221"
+msgid "Enable the advanced shader upscaler for video playback."
+msgstr ""
+
+#. Title of the setting that selects the advanced upscaler quality preset
+#: system/settings/settings.xml
+#: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+msgctxt "#39222"
+msgid "Advanced upscaler preset"
+msgstr ""
+
+#. Help text for setting "Advanced upscaler preset" of label #39222
+#: system/settings/settings.xml
+#: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+msgctxt "#39223"
+msgid "Select the quality preset for the advanced upscaler. Auto uses Extra High for 25 fps or below, High for up to 30 fps, and Normal above 30 fps."
+msgstr ""
+
+#. Option label for Extra High advanced upscaler preset
+#: system/settings/settings.xml
+#: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+msgctxt "#39224"
+msgid "Extra High"
+msgstr ""
+
+#. Title of the setting that selects the advanced upscaler content mode
+#: system/settings/settings.xml
+#: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+msgctxt "#39225"
+msgid "Advanced upscaler mode"
+msgstr ""
+
+#. Help text for setting "Advanced upscaler mode" of label #39225
+#: system/settings/settings.xml
+#: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+msgctxt "#39226"
+msgid "Select the content mode for the advanced upscaler (Auto, Anime, or Live-Action)."
+msgstr ""
+
+#. Option label for Anime advanced upscaler mode
+#: system/settings/settings.xml
+#: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+msgctxt "#39227"
+msgid "Anime"
+msgstr ""
+
+#. Option label for Live-Action advanced upscaler mode
+#: system/settings/settings.xml
+#: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+msgctxt "#39228"
+msgid "Live-Action"
+msgstr ""
+
+#. Dynamic option label for Auto advanced upscaler mode when Anime is active
+#: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+msgctxt "#39229"
+msgid "Auto (Anime)"
+msgstr ""
+
+#. Dynamic option label for Auto advanced upscaler mode when Live-Action is active
+#: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+msgctxt "#39230"
+msgid "Auto (Live-Action)"
+msgstr ""
+
+#. Option label for Native (1:1 10-bit hardware overlay passthrough) advanced upscaler preset
+#: system/settings/settings.xml
+#: xbmc/video/dialogs/GUIDialogVideoSettings.cpp
+msgctxt "#39231"
+msgid "Native"
+msgstr ""
+
+#empty strings from id 39232 to 39899
 
 #. List formatting: pattern used to join a list of exactly two items, e.g. "A and B"
 #. STR_LIST_AND_TWO

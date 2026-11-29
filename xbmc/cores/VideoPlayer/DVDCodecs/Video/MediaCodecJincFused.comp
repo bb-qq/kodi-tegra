@@ -1,0 +1,311 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : enable
+precision mediump float;
+precision highp int;
+layout(local_size_x=32, local_size_y=8) in;
+layout(push_constant) uniform Push {
+    int srcW;
+    int srcH;
+    int uvW;
+    int uvH;
+    int dstW;
+    int dstH;
+    float yOffset;
+    float yScale;
+    float uvScale;
+    float rV;
+    float gU;
+    float gV;
+    float bU;
+    float arStrength;
+    float sharpStrength;
+    float ditherScale;
+} pc;
+layout(binding=0) uniform mediump sampler2D texY;
+layout(binding=1) uniform mediump sampler2D texUV;
+layout(binding=2, rgb10_a2) uniform writeonly mediump image2D dst;
+
+mediump float bayer4(ivec2 p) {
+    int x = p.x & 3;
+    int y = p.y & 3;
+    int b = (((x ^ y) & 1) << 3) | ((y & 1) << 2) | (((x ^ y) & 2)) | ((y & 2) >> 1);
+    return (float(b) + 0.5) * (1.0 / 16.0) - 0.5;
+}
+
+// Parameterized YUV -> full RGB in mediump (half2-friendly)
+mediump vec4 yuvToRgb(mediump float y, mediump vec2 uv, mediump float d) {
+    mediump float yy = (y - pc.yOffset) * pc.yScale + d;
+    mediump vec2 cc = (uv - vec2(128.0 / 255.0)) * pc.uvScale;
+    mediump float r = yy + pc.rV * cc.y;
+    mediump float g = yy + pc.gU * cc.x + pc.gV * cc.y;
+    mediump float b = yy + pc.bU * cc.x;
+    return vec4(clamp(vec3(r, g, b), 0.0, 1.0), 1.0);
+}
+shared uint sy[11][32];
+shared uint suv_h[12][32];
+
+void loadAndHorizUv(int row, int lane, uint u0, uint u1, uint u2, uint u3,
+                    mediump vec4 hw, ivec2 gu) {
+    uint packed = 0u;
+    if (lane < 12) {
+        mediump vec2 uv = texelFetch(texUV, clamp(gu + ivec2(lane, row), ivec2(0), ivec2(pc.uvW - 1, pc.uvH - 1)), 0).rg;
+        packed = packHalf2x16(uv);
+    }
+    mediump vec2 s0 = unpackHalf2x16(subgroupShuffle(packed, u0));
+    mediump vec2 s1 = unpackHalf2x16(subgroupShuffle(packed, u1));
+    mediump vec2 s2 = unpackHalf2x16(subgroupShuffle(packed, u2));
+    mediump vec2 s3 = unpackHalf2x16(subgroupShuffle(packed, u3));
+    mediump vec2 res = s0 * hw.x + s1 * hw.y + s2 * hw.z + s3 * hw.w;
+    res = clamp(res, min(s1, s2), max(s1, s2));
+    suv_h[row][lane] = packHalf2x16(res);
+}
+
+void main() {
+    int lane = int(gl_LocalInvocationID.x), warp = int(gl_LocalInvocationID.y);
+    ivec2 gy = ivec2(gl_WorkGroupID.xy) * 16 - 3;
+    ivec2 gu = ivec2(gl_WorkGroupID.xy) * 8 - 2;
+    if (lane < 22) {
+        mediump float a = texelFetch(texY, clamp(gy + ivec2(lane, warp * 2), ivec2(0), ivec2(pc.srcW - 1, pc.srcH - 1)), 0).r;
+        mediump float b = texelFetch(texY, clamp(gy + ivec2(lane, warp * 2 + 1), ivec2(0), ivec2(pc.srcW - 1, pc.srcH - 1)), 0).r;
+        sy[warp][lane] = packHalf2x16(vec2(a, b));
+    }
+    if (warp < 3 && lane < 22) {
+        mediump float a = texelFetch(texY, clamp(gy + ivec2(lane, (warp + 8) * 2), ivec2(0), ivec2(pc.srcW - 1, pc.srcH - 1)), 0).r;
+        mediump float b = texelFetch(texY, clamp(gy + ivec2(lane, (warp + 8) * 2 + 1), ivec2(0), ivec2(pc.srcW - 1, pc.srcH - 1)), 0).r;
+        sy[warp + 8][lane] = packHalf2x16(vec2(a, b));
+    }
+    // Horizontal 4-tap Catmull-Rom UV via subgroupShuffle (0 bank conflicts, 11/12 rows)
+    uint ux = uint(lane >> 2);
+    bool mirror = (lane & 2) != 0;
+    uint u0 = mirror ? (ux + 4u) : (ux + 0u);
+    uint u1 = mirror ? (ux + 3u) : (ux + 1u);
+    uint u2 = mirror ? (ux + 2u) : (ux + 2u);
+    uint u3 = mirror ? (ux + 1u) : (ux + 3u);
+    bool uvOuter = (((lane ^ (lane >> 1)) & 1) == 0);
+    mediump vec4 hw = uvOuter
+        ? vec4(-4.39453125e-02, 3.89648438e-01, 7.27539062e-01, -7.32421875e-02)
+        : vec4(-6.83593750e-03, 9.08203125e-02, 9.63867188e-01, -4.78515625e-02);
+    loadAndHorizUv(warp, lane, u0, u1, u2, u3, hw, gu);
+    if (warp < 4) {
+        loadAndHorizUv(warp + 8, lane, u0, u1, u2, u3, hw, gu);
+    }
+    barrier();
+    ivec2 p = ivec2(gl_WorkGroupID.xy) * 32 + ivec2(lane, warp * 4);
+    if (p.x >= pc.dstW || p.y >= pc.dstH) return;
+    int kx = lane >> 1;
+    mediump vec2 ya = vec2(0.0), yb = vec2(0.0);
+    {
+        int cx = kx + (((lane & 1) == 0) ? 2 : 4);
+        mediump vec2 a = unpackHalf2x16(sy[warp+0][cx]);
+        mediump vec2 b = unpackHalf2x16(sy[warp+3][cx]);
+        ya += a * 1.45336229e-03; yb += b * 1.45336229e-03;
+    }
+    {
+        int cx = kx + (((lane & 1) == 0) ? 3 : 3);
+        mediump vec2 a = unpackHalf2x16(sy[warp+0][cx]);
+        mediump vec2 b = unpackHalf2x16(sy[warp+3][cx]);
+        ya += a * 3.06631326e-03; yb += b * 3.06631326e-03;
+    }
+    {
+        int cx = kx + (((lane & 1) == 0) ? 1 : 5);
+        mediump vec2 a = unpackHalf2x16(((sy[warp+0][cx] >> 16u) | (sy[warp+1][cx] << 16u)));
+        mediump vec2 b = unpackHalf2x16(((sy[warp+2][cx] >> 16u) | (sy[warp+3][cx] << 16u)));
+        ya += a * 7.27933683e-03; yb += b * 7.27933683e-03;
+    }
+    {
+        int cx = kx + (((lane & 1) == 0) ? 2 : 4);
+        mediump vec2 a = unpackHalf2x16(((sy[warp+0][cx] >> 16u) | (sy[warp+1][cx] << 16u)));
+        mediump vec2 b = unpackHalf2x16(((sy[warp+2][cx] >> 16u) | (sy[warp+3][cx] << 16u)));
+        ya += a * -2.99022148e-02; yb += b * -2.99022148e-02;
+    }
+    {
+        int cx = kx + (((lane & 1) == 0) ? 3 : 3);
+        mediump vec2 a = unpackHalf2x16(((sy[warp+0][cx] >> 16u) | (sy[warp+1][cx] << 16u)));
+        mediump vec2 b = unpackHalf2x16(((sy[warp+2][cx] >> 16u) | (sy[warp+3][cx] << 16u)));
+        ya += a * -4.62274145e-02; yb += b * -4.62274145e-02;
+    }
+    {
+        int cx = kx + (((lane & 1) == 0) ? 4 : 2);
+        mediump vec2 a = unpackHalf2x16(((sy[warp+0][cx] >> 16u) | (sy[warp+1][cx] << 16u)));
+        mediump vec2 b = unpackHalf2x16(((sy[warp+2][cx] >> 16u) | (sy[warp+3][cx] << 16u)));
+        ya += a * -4.06554300e-03; yb += b * -4.06554300e-03;
+    }
+    {
+        int cx = kx + (((lane & 1) == 0) ? 5 : 1);
+        mediump vec2 a = unpackHalf2x16(((sy[warp+0][cx] >> 16u) | (sy[warp+1][cx] << 16u)));
+        mediump vec2 b = unpackHalf2x16(((sy[warp+2][cx] >> 16u) | (sy[warp+3][cx] << 16u)));
+        ya += a * 1.45336229e-03; yb += b * 1.45336229e-03;
+    }
+    {
+        int cx = kx + (((lane & 1) == 0) ? 0 : 6);
+        mediump vec2 a = unpackHalf2x16(sy[warp+1][cx]);
+        mediump vec2 b = unpackHalf2x16(sy[warp+2][cx]);
+        ya += a * 1.45336229e-03; yb += b * 1.45336229e-03;
+    }
+    {
+        int cx = kx + (((lane & 1) == 0) ? 1 : 5);
+        mediump vec2 a = unpackHalf2x16(sy[warp+1][cx]);
+        mediump vec2 b = unpackHalf2x16(sy[warp+2][cx]);
+        ya += a * -2.99022148e-02; yb += b * -2.99022148e-02;
+    }
+    {
+        int cx = kx + (((lane & 1) == 0) ? 2 : 4);
+        mediump vec2 a = unpackHalf2x16(sy[warp+1][cx]);
+        mediump vec2 b = unpackHalf2x16(sy[warp+2][cx]);
+        ya += a * 7.36530232e-02; yb += b * 7.36530232e-02;
+    }
+    {
+        int cx = kx + (((lane & 1) == 0) ? 3 : 3);
+        mediump vec2 a = unpackHalf2x16(sy[warp+1][cx]);
+        mediump vec2 b = unpackHalf2x16(sy[warp+2][cx]);
+        ya += a * 2.82891268e-01; yb += b * 2.82891268e-01;
+    }
+    {
+        int cx = kx + (((lane & 1) == 0) ? 4 : 2);
+        mediump vec2 a = unpackHalf2x16(sy[warp+1][cx]);
+        mediump vec2 b = unpackHalf2x16(sy[warp+2][cx]);
+        ya += a * -5.76578245e-02; yb += b * -5.76578245e-02;
+    }
+    {
+        int cx = kx + (((lane & 1) == 0) ? 5 : 1);
+        mediump vec2 a = unpackHalf2x16(sy[warp+1][cx]);
+        mediump vec2 b = unpackHalf2x16(sy[warp+2][cx]);
+        ya += a * 6.37445504e-03; yb += b * 6.37445504e-03;
+    }
+    {
+        int cx = kx + (((lane & 1) == 0) ? 0 : 6);
+        mediump vec2 a = unpackHalf2x16(((sy[warp+1][cx] >> 16u) | (sy[warp+2][cx] << 16u)));
+        mediump vec2 b = unpackHalf2x16(((sy[warp+1][cx] >> 16u) | (sy[warp+2][cx] << 16u)));
+        ya += a * 3.06631326e-03; yb += b * 3.06631326e-03;
+    }
+    {
+        int cx = kx + (((lane & 1) == 0) ? 1 : 5);
+        mediump vec2 a = unpackHalf2x16(((sy[warp+1][cx] >> 16u) | (sy[warp+2][cx] << 16u)));
+        mediump vec2 b = unpackHalf2x16(((sy[warp+1][cx] >> 16u) | (sy[warp+2][cx] << 16u)));
+        ya += a * -4.62274145e-02; yb += b * -4.62274145e-02;
+    }
+    {
+        int cx = kx + (((lane & 1) == 0) ? 2 : 4);
+        mediump vec2 a = unpackHalf2x16(((sy[warp+1][cx] >> 16u) | (sy[warp+2][cx] << 16u)));
+        mediump vec2 b = unpackHalf2x16(((sy[warp+1][cx] >> 16u) | (sy[warp+2][cx] << 16u)));
+        ya += a * 2.82891268e-01; yb += b * 2.82891268e-01;
+    }
+    {
+        int cx = kx + (((lane & 1) == 0) ? 3 : 3);
+        mediump vec2 a = unpackHalf2x16(((sy[warp+1][cx] >> 16u) | (sy[warp+2][cx] << 16u)));
+        mediump vec2 b = unpackHalf2x16(((sy[warp+1][cx] >> 16u) | (sy[warp+2][cx] << 16u)));
+        ya += a * 6.79439199e-01; yb += b * 6.79439199e-01;
+    }
+    {
+        int cx = kx + (((lane & 1) == 0) ? 4 : 2);
+        mediump vec2 a = unpackHalf2x16(((sy[warp+1][cx] >> 16u) | (sy[warp+2][cx] << 16u)));
+        mediump vec2 b = unpackHalf2x16(((sy[warp+1][cx] >> 16u) | (sy[warp+2][cx] << 16u)));
+        ya += a * -2.38598898e-02; yb += b * -2.38598898e-02;
+    }
+    {
+        int cx = kx + (((lane & 1) == 0) ? 5 : 1);
+        mediump vec2 a = unpackHalf2x16(((sy[warp+1][cx] >> 16u) | (sy[warp+2][cx] << 16u)));
+        mediump vec2 b = unpackHalf2x16(((sy[warp+1][cx] >> 16u) | (sy[warp+2][cx] << 16u)));
+        ya += a * 2.89200313e-03; yb += b * 2.89200313e-03;
+    }
+    {
+        int cx = kx + (((lane & 1) == 0) ? 1 : 5);
+        mediump vec2 a = unpackHalf2x16(sy[warp+2][cx]);
+        mediump vec2 b = unpackHalf2x16(sy[warp+1][cx]);
+        ya += a * -4.06554300e-03; yb += b * -4.06554300e-03;
+    }
+    {
+        int cx = kx + (((lane & 1) == 0) ? 2 : 4);
+        mediump vec2 a = unpackHalf2x16(sy[warp+2][cx]);
+        mediump vec2 b = unpackHalf2x16(sy[warp+1][cx]);
+        ya += a * -5.76578245e-02; yb += b * -5.76578245e-02;
+    }
+    {
+        int cx = kx + (((lane & 1) == 0) ? 3 : 3);
+        mediump vec2 a = unpackHalf2x16(sy[warp+2][cx]);
+        mediump vec2 b = unpackHalf2x16(sy[warp+1][cx]);
+        ya += a * -2.38598898e-02; yb += b * -2.38598898e-02;
+    }
+    {
+        int cx = kx + (((lane & 1) == 0) ? 4 : 2);
+        mediump vec2 a = unpackHalf2x16(sy[warp+2][cx]);
+        mediump vec2 b = unpackHalf2x16(sy[warp+1][cx]);
+        ya += a * -4.62274145e-02; yb += b * -4.62274145e-02;
+    }
+    {
+        int cx = kx + (((lane & 1) == 0) ? 5 : 1);
+        mediump vec2 a = unpackHalf2x16(sy[warp+2][cx]);
+        mediump vec2 b = unpackHalf2x16(sy[warp+1][cx]);
+        ya += a * 6.51004990e-03; yb += b * 6.51004990e-03;
+    }
+    {
+        int cx = kx + (((lane & 1) == 0) ? 1 : 5);
+        mediump vec2 a = unpackHalf2x16(((sy[warp+2][cx] >> 16u) | (sy[warp+3][cx] << 16u)));
+        mediump vec2 b = unpackHalf2x16(((sy[warp+0][cx] >> 16u) | (sy[warp+1][cx] << 16u)));
+        ya += a * 1.45336229e-03; yb += b * 1.45336229e-03;
+    }
+    {
+        int cx = kx + (((lane & 1) == 0) ? 2 : 4);
+        mediump vec2 a = unpackHalf2x16(((sy[warp+2][cx] >> 16u) | (sy[warp+3][cx] << 16u)));
+        mediump vec2 b = unpackHalf2x16(((sy[warp+0][cx] >> 16u) | (sy[warp+1][cx] << 16u)));
+        ya += a * 6.37445504e-03; yb += b * 6.37445504e-03;
+    }
+    {
+        int cx = kx + (((lane & 1) == 0) ? 3 : 3);
+        mediump vec2 a = unpackHalf2x16(((sy[warp+2][cx] >> 16u) | (sy[warp+3][cx] << 16u)));
+        mediump vec2 b = unpackHalf2x16(((sy[warp+0][cx] >> 16u) | (sy[warp+1][cx] << 16u)));
+        ya += a * 2.89200313e-03; yb += b * 2.89200313e-03;
+    }
+    {
+        int cx = kx + (((lane & 1) == 0) ? 4 : 2);
+        mediump vec2 a = unpackHalf2x16(((sy[warp+2][cx] >> 16u) | (sy[warp+3][cx] << 16u)));
+        mediump vec2 b = unpackHalf2x16(((sy[warp+0][cx] >> 16u) | (sy[warp+1][cx] << 16u)));
+        ya += a * 6.51004990e-03; yb += b * 6.51004990e-03;
+    }
+    // Y-only Contrast-Adaptive Soft-AR (half2 SIMD)
+    int ax = kx + (((lane & 1) == 0) ? 2 : 3);
+    mediump vec2 c0 = unpackHalf2x16(sy[warp + 1][ax]);
+    mediump vec2 c1 = unpackHalf2x16(sy[warp + 1][ax + 1]);
+    mediump vec2 c2 = unpackHalf2x16(sy[warp + 2][ax]);
+    mediump vec2 c3 = unpackHalf2x16(sy[warp + 2][ax + 1]);
+    mediump float lo0 = min(min(c0.x, c0.y), min(c1.x, c1.y));
+    mediump float hi0 = max(max(c0.x, c0.y), max(c1.x, c1.y));
+    mediump float lo1 = min(min(c0.y, c2.x), min(c1.y, c3.x));
+    mediump float hi1 = max(max(c0.y, c2.x), max(c1.y, c3.x));
+    mediump float lo2 = min(min(c2.x, c2.y), min(c3.x, c3.y));
+    mediump float hi2 = max(max(c2.x, c2.y), max(c3.x, c3.y));
+    mediump vec2 loA = vec2(lo0, lo1), hiA = vec2(hi0, hi1);
+    mediump vec2 loB = vec2(lo1, lo2), hiB = vec2(hi1, hi2);
+    mediump vec2 avgA = vec2(0.25 * (c0.x + c0.y + c1.x + c1.y),
+                             0.25 * (c0.y + c2.x + c1.y + c3.x));
+    mediump vec2 avgB = vec2(0.25 * (c0.y + c2.x + c1.y + c3.x),
+                             0.25 * (c2.x + c2.y + c3.x + c3.y));
+    mediump vec2 rangeA = hiA - loA;
+    mediump vec2 rangeB = hiB - loB;
+    // Bell-shaped contrast gain: 0 on flat noise, peaks on medium detail, tapers on extreme edges
+    mediump vec2 gainA = clamp(rangeA * 8.0, 0.0, 1.0) * (1.0 - clamp(rangeA * 1.5, 0.0, 0.7)) * pc.sharpStrength;
+    mediump vec2 gainB = clamp(rangeB * 8.0, 0.0, 1.0) * (1.0 - clamp(rangeB * 1.5, 0.0, 0.7)) * pc.sharpStrength;
+    ya = ya + (ya - avgA) * gainA;
+    yb = yb + (yb - avgB) * gainB;
+    // Contrast-adaptive soft AR: preserves subtle low-contrast detail, suppresses edge ringing
+    mediump vec2 tA = clamp((hiA - loA) * 6.0, 0.0, 1.0) * pc.arStrength;
+    mediump vec2 tB = clamp((hiB - loB) * 6.0, 0.0, 1.0) * pc.arStrength;
+    ya = mix(ya, clamp(ya, loA, hiA), tA);
+    yb = mix(yb, clamp(yb, loB, hiB), tB);
+    // Vertical 4-tap Catmull-Rom UV + monotonic 1-D AR (register-lifetime optimized)
+    mediump vec2 r0 = unpackHalf2x16(suv_h[warp + 0][lane]);
+    mediump vec2 r1 = unpackHalf2x16(suv_h[warp + 1][lane]);
+    mediump vec2 r2 = unpackHalf2x16(suv_h[warp + 2][lane]);
+    mediump vec2 r3 = unpackHalf2x16(suv_h[warp + 3][lane]);
+    mediump vec2 vLo = min(r1, r2), vHi = max(r1, r2);
+    mediump vec2 uv0 = clamp(r0 * -4.39453125e-02 + r1 * 3.89648438e-01 + r2 * 7.27539062e-01 + r3 * -7.32421875e-02, vLo, vHi);
+    mediump vec2 uv1 = clamp(r0 * -6.83593750e-03 + r1 * 9.08203125e-02 + r2 * 9.63867188e-01 + r3 * -4.78515625e-02, vLo, vHi);
+    mediump vec2 r4 = unpackHalf2x16(suv_h[warp + 4][lane]);
+    vLo = min(r2, r3); vHi = max(r2, r3);
+    mediump vec2 uv2 = clamp(r1 * -4.78515625e-02 + r2 * 9.63867188e-01 + r3 * 9.08203125e-02 + r4 * -6.83593750e-03, vLo, vHi);
+    mediump vec2 uv3 = clamp(r1 * -7.32421875e-02 + r2 * 7.27539062e-01 + r3 * 3.89648438e-01 + r4 * -4.39453125e-02, vLo, vHi);
+    if (p.y + 0 < pc.dstH) { mediump float d = bayer4(p + ivec2(0, 0)) * pc.ditherScale; imageStore(dst, p + ivec2(0, 0), yuvToRgb(ya.x, uv0, d)); }
+    if (p.y + 1 < pc.dstH) { mediump float d = bayer4(p + ivec2(0, 1)) * pc.ditherScale; imageStore(dst, p + ivec2(0, 1), yuvToRgb(yb.x, uv1, d)); }
+    if (p.y + 2 < pc.dstH) { mediump float d = bayer4(p + ivec2(0, 2)) * pc.ditherScale; imageStore(dst, p + ivec2(0, 2), yuvToRgb(ya.y, uv2, d)); }
+    if (p.y + 3 < pc.dstH) { mediump float d = bayer4(p + ivec2(0, 3)) * pc.ditherScale; imageStore(dst, p + ivec2(0, 3), yuvToRgb(yb.y, uv3, d)); }
+}

@@ -121,6 +121,12 @@ void CRendererMediaCodecSurface::ReleaseBuffer(int idx)
   ReleaseVideoBuffer(idx, false);
 }
 
+bool CRendererMediaCodecSurface::ConfigChanged(const VideoPicture& picture)
+{
+  auto* mcvb = dynamic_cast<CMediaCodecVideoBuffer*>(picture.videoBuffer);
+  return !mcvb || mcvb->HasSurfaceTexture();
+}
+
 bool CRendererMediaCodecSurface::Supports(ERENDERFEATURE feature) const
 {
   if (feature == RENDERFEATURE_ZOOM || feature == RENDERFEATURE_STRETCH ||

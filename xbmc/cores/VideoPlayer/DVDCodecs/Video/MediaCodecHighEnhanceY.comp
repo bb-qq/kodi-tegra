@@ -1,0 +1,135 @@
+#version 450
+precision mediump float;
+precision highp int;
+
+layout(local_size_x = 32, local_size_y = 16) in;
+
+layout(binding = 0) uniform mediump sampler2D srcY;
+layout(binding = 1, r16f) uniform writeonly highp image2D dstY;
+
+layout(push_constant) uniform HighEnhancePush {
+    int width;
+    int height;
+    float sharpStrength; // default 0.50 (matches Adaptive 5)
+    float thinStrength;  // default 0.50 (matches Thin 10/20)
+} pc;
+
+shared mediump float sY[18][35];
+shared mediump float sY2[16][33];
+shared mediump float sE[16][33];
+shared mediump float sD[16][33];
+
+void main() {
+    // 32x16 workgroup -> 30x14 output (2-pixel halo: 1px for Adaptive+AB/Sobel, 1px for aWarpSharp Thin)
+    int baseX = int(gl_WorkGroupID.x) * 30;
+    int baseY = int(gl_WorkGroupID.y) * 14;
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    ivec2 maxP = ivec2(pc.width - 1, pc.height - 1);
+
+    // Cooperative 34x18 load (612 texels across 512 threads = 1.195 fetches/thread)
+    uint tid = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
+    for (uint idx = tid; idx < 612u; idx += 512u) {
+        int ty = int((idx * 1928u) >> 16u);
+        int tx = int(idx) - ty * 34;
+        int sx = clamp(baseX + tx - 2, 0, maxP.x);
+        int sy = clamp(baseY + ty - 2, 0, maxP.y);
+        sY[ty][tx] = texelFetch(srcY, ivec2(sx, sy), 0).r;
+    }
+    barrier();
+
+    // Pass 1 (1-to-1, 512 threads -> 32x16 sD + sE):
+    // Inverse-Contrast Soft-Knee AdaptiveSharpen delta + Sobel edge map
+    mediump float c = sY[ly + 1][lx + 1];
+    mediump float loCross, hiCross;
+    {
+        int sx1 = lx + 1;
+        int sy1 = ly + 1;
+        mediump float tl = sY[sy1 - 1][sx1 - 1];
+        mediump float t  = sY[sy1 - 1][sx1];
+        mediump float tr = sY[sy1 - 1][sx1 + 1];
+        mediump float l  = sY[sy1][sx1 - 1];
+        mediump float r  = sY[sy1][sx1 + 1];
+        mediump float bl = sY[sy1 + 1][sx1 - 1];
+        mediump float b  = sY[sy1 + 1][sx1];
+        mediump float br = sY[sy1 + 1][sx1 + 1];
+
+        mediump float gx = (tr + 2.0 * r + br) - (tl + 2.0 * l + bl);
+        mediump float gy = (bl + 2.0 * b + br) - (tl + 2.0 * t + tr);
+        mediump float grad = clamp(sqrt(gx * gx + gy * gy) * 0.25, 0.0, 1.0);
+        sE[ly][lx] = grad;
+
+        mediump float blur = 0.36 * c + 0.12 * (t + b + l + r) + 0.04 * (tl + tr + bl + br);
+        loCross = min(c, min(min(t, b), min(l, r)));
+        hiCross = max(c, max(max(t, b), max(l, r)));
+        mediump float lo = min(loCross, min(min(tl, tr), min(bl, br)));
+        mediump float hi = max(hiCross, max(max(tl, tr), max(bl, br)));
+        mediump float range = hi - lo;
+
+        mediump float hp = c - blur;
+        mediump float hpLin = (c * c - blur * blur) / max(c + blur, 0.08);
+        mediump float detailRaw = mix(hp, hpLin, 0.45);
+        mediump float detail = detailRaw / (1.0 + abs(detailRaw) * 3.5);
+        mediump float flatGate = clamp((range - 0.010) * 20.0, 0.0, 1.0);
+        mediump float invContrast = 1.0 / (1.0 + range * 1.1 + grad * 0.8);
+        sD[ly][lx] = detail * (pc.sharpStrength * 1.85) * flatGate * invContrast;
+    }
+    barrier();
+
+    // Pass 1.5 (exact madVR AntiBloating[0,0,1]: delta_ab = delta - blur3x3(delta), then 3x3 cross AR clamp)
+    {
+        int xL = max(lx - 1, 0), xR = min(lx + 1, 31);
+        int yT = max(ly - 1, 0), yB = min(ly + 1, 15);
+        mediump float dC = sD[ly][lx];
+        mediump float blurD = 0.36 * dC
+                            + 0.12 * (sD[yT][lx] + sD[yB][lx] + sD[ly][xL] + sD[ly][xR])
+                            + 0.04 * (sD[yT][xL] + sD[yT][xR] + sD[yB][xL] + sD[yB][xR]);
+        mediump float yAb = c + (dC - blurD);
+        sY2[ly][lx] = clamp(yAb, loCross, hiCross);
+    }
+    barrier();
+
+    if (lx < 1 || lx > 30 || ly < 1 || ly > 14) {
+        return;
+    }
+    ivec2 p = ivec2(baseX + lx - 1, baseY + ly - 1);
+    if (p.x >= pc.width || p.y >= pc.height) {
+        return;
+    }
+
+    // Pass 2: aWarpSharp-style Thin Edges (matches shield-thin-awarp.frag)
+    mediump float eTL = sE[ly - 1][lx - 1];
+    mediump float eT  = sE[ly - 1][lx];
+    mediump float eTR = sE[ly - 1][lx + 1];
+    mediump float eL  = sE[ly][lx - 1];
+    mediump float eR  = sE[ly][lx + 1];
+    mediump float eBL = sE[ly + 1][lx - 1];
+    mediump float eB  = sE[ly + 1][lx];
+    mediump float eBR = sE[ly + 1][lx + 1];
+
+    mediump vec2 g = vec2((eTL + 2.0 * eL + eBL) - (eTR + 2.0 * eR + eBR),
+                          (eTL + 2.0 * eT + eTR) - (eBL + 2.0 * eB + eBR)) * 0.25;
+    mediump float str = pc.thinStrength * 2.5;
+    mediump float maxWarp = max(0.25, pc.thinStrength * 0.85);
+    mediump vec2 disp = g * str;
+    mediump float d2 = dot(disp, disp);
+    mediump float outVal = sY2[ly][lx];
+    if (d2 > 1e-6) {
+        if (d2 > maxWarp * maxWarp) {
+            disp *= maxWarp * inversesqrt(d2);
+        }
+        disp = clamp(disp, vec2(-0.99), vec2(0.99));
+        int ix0 = (disp.x < 0.0) ? (lx - 1) : lx;
+        int iy0 = (disp.y < 0.0) ? (ly - 1) : ly;
+        mediump vec2 f = vec2((disp.x < 0.0) ? (1.0 + disp.x) : disp.x,
+                              (disp.y < 0.0) ? (1.0 + disp.y) : disp.y);
+        outVal = mix(mix(sY2[iy0][ix0], sY2[iy0][ix0 + 1], f.x),
+                     mix(sY2[iy0 + 1][ix0], sY2[iy0 + 1][ix0 + 1], f.x), f.y);
+    }
+
+    mediump float c2 = sY2[ly][lx];
+    mediump float minCross = min(c2, min(min(sY2[ly - 1][lx], sY2[ly + 1][lx]), min(sY2[ly][lx - 1], sY2[ly][lx + 1])));
+    mediump float maxCross = max(c2, max(max(sY2[ly - 1][lx], sY2[ly + 1][lx]), max(sY2[ly][lx - 1], sY2[ly][lx + 1])));
+    highp float ov = clamp(outVal, minCross, maxCross);
+    imageStore(dstY, p, vec4(ov, 0.0, 0.0, 1.0));
+}

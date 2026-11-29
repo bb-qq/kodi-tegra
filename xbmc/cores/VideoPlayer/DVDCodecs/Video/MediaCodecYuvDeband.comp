@@ -1,0 +1,72 @@
+#version 450
+precision mediump float;
+precision highp int;
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0) uniform mediump sampler2D srcTex;
+layout(binding = 1, rgba16f) uniform writeonly mediump image2D dstTex;
+
+layout(push_constant) uniform DebandPush {
+    int width;
+    int height;
+    int maxRadius;     // Y: 15, UV: 8
+    uint frameIndex;
+    float avgThr;      // Y: 1.8/255, UV: 1.8/255
+    float maxThr;      // Y: 3.5/255, UV: 3.5/255
+    float midThr;      // Y: 1.8/255, UV: 1.8/255
+    float strength;    // 1.0 (0.0 disables debanding)
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.width || p.y >= pc.height) {
+        return;
+    }
+
+    mediump vec2 c = texelFetch(srcTex, p, 0).rg;
+    if (pc.strength <= 0.0 || pc.maxRadius < 2) {
+        imageStore(dstTex, p, vec4(c, 0.0, 1.0));
+        return;
+    }
+
+    // Deterministic per-pixel + temporal (64-frame cycle) hash for symmetric 4-tap offset.
+    uint h = uint(p.x) * 374761393u + uint(p.y) * 668265263u + (pc.frameIndex & 63u) * 2654435761u;
+    h ^= h >> 13u;
+    h *= 1274126177u;
+    h ^= h >> 16u;
+    uint h2 = (h ^ (h >> 11u)) * 2246822519u;
+    h2 ^= h2 >> 15u;
+
+    uint span = uint(2 * pc.maxRadius + 1);
+    int dx = int(((h & 0xFFFFu) * span) >> 16u) - pc.maxRadius;
+    int dy = int(((h2 & 0xFFFFu) * span) >> 16u) - pc.maxRadius;
+    if (abs(dx) + abs(dy) < 2) {
+        dx = 2;
+        dy = 1;
+    }
+
+    ivec2 maxP = ivec2(pc.width - 1, pc.height - 1);
+    ivec2 p1 = clamp(p + ivec2(dx, dy), ivec2(0), maxP);
+    ivec2 p2 = clamp(p - ivec2(dx, dy), ivec2(0), maxP);
+    ivec2 p3 = clamp(p + ivec2(-dy, dx), ivec2(0), maxP);
+    ivec2 p4 = clamp(p - ivec2(-dy, dx), ivec2(0), maxP);
+
+    mediump vec2 s1 = texelFetch(srcTex, p1, 0).rg;
+    mediump vec2 s2 = texelFetch(srcTex, p2, 0).rg;
+    mediump vec2 s3 = texelFetch(srcTex, p3, 0).rg;
+    mediump vec2 s4 = texelFetch(srcTex, p4, 0).rg;
+
+    mediump vec2 avg = 0.25 * (s1 + s2 + s3 + s4);
+    mediump vec2 avgDif = abs(c - avg);
+    mediump vec2 maxDif = max(max(abs(c - s1), abs(c - s2)), max(abs(c - s3), abs(c - s4)));
+    mediump vec2 midDif = max(abs(0.5 * (s1 + s2) - c), abs(0.5 * (s3 + s4) - c));
+
+    mediump vec2 wAvg = clamp(1.0 - avgDif * pc.avgThr, 0.0, 1.0);
+    mediump vec2 wMax = clamp(1.0 - maxDif * pc.maxThr, 0.0, 1.0);
+    mediump vec2 wMid = clamp(1.0 - midDif * pc.midThr, 0.0, 1.0);
+    mediump vec2 w = min(wAvg, min(wMax, wMid)) * pc.strength;
+
+    mediump vec2 outVal = mix(c, avg, w);
+    imageStore(dstTex, p, vec4(outVal, 0.0, 1.0));
+}

@@ -22,6 +22,7 @@
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
 #include "guilib/DispResource.h"
+#include "settings/lib/ISettingCallback.h"
 #include "threads/SystemClock.h"
 #include "threads/Thread.h"
 #include "utils/LanguageTag.h"
@@ -281,7 +282,8 @@ class CProcessInfo;
 class CJobQueue;
 
 class CVideoPlayer : public IPlayer, public CThread, public IVideoPlayer,
-                     public IDispResource, public IRenderLoop, public IRenderMsg
+                     public IDispResource, public IRenderLoop, public IRenderMsg,
+                     public ISettingCallback
 {
   enum class UpdateStreamDetails : bool
   {
@@ -388,6 +390,7 @@ public:
   unsigned int GetOrientation() const override;
   void TriggerUpdateResolution() override;
   bool IsRenderingVideo() const override;
+  void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
   bool HasVisibleOverlay() const override;
   bool IsLiveStream() const override;
   bool IsStreaming() const override;

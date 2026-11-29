@@ -16,3 +16,7 @@ if(TARGET ${APP_NAME_LC}::OpenGLES)
 endif()
 
 core_add_library(windowing_android)
+
+if(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+  target_compile_definitions(windowing_android PRIVATE KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+endif()

@@ -1,0 +1,161 @@
+#version 450
+precision mediump float;
+precision highp int;
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) uniform mediump sampler2D inY;
+layout(binding = 1, r16f) uniform writeonly highp image2D outY;
+layout(push_constant) uniform Push { int width; int height; float factor; float pad; } pc;
+shared mediump float sY[32][33];
+shared uvec2 sF[32][33];
+
+uvec2 pack4(mediump vec4 v) { return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw)); }
+mediump vec4 unpack4(uvec2 p) { return vec4(unpackHalf2x16(p.x), unpackHalf2x16(p.y)); }
+
+void main() {
+    int baseX = int(gl_WorkGroupID.x) * 26;
+    int baseY = int(gl_WorkGroupID.y) * 26;
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    ivec2 maxP = ivec2(pc.width - 1, pc.height - 1);
+
+    // Load 32x32 input Y tile (4 fetches/thread, coalesced 16x16 quadrants)
+    for (int oy = 0; oy < 32; oy += 16) {
+        int ty = ly + oy;
+        int gy = clamp(baseY + ty - 3, 0, maxP.y);
+        for (int ox = 0; ox < 32; ox += 16) {
+            int tx = lx + ox;
+            int gx = clamp(baseX + tx - 3, 0, maxP.x);
+            sY[ty][tx] = texelFetch(inY, ivec2(gx, gy), 0).r;
+        }
+    }
+    barrier();
+
+    // Stage 0 (L0: 1->4 + 8x8 phase): 30x30 inner pixels -> sF
+    for (int oy = 0; oy < 32; oy += 16) {
+        int ty = ly + oy;
+        if (ty >= 1 && ty <= 30) {
+            int gy = clamp(baseY + ty - 3, 0, maxP.y);
+            bool by = ((gy + 1) & 6) == 0;
+            for (int ox = 0; ox < 32; ox += 16) {
+                int tx = lx + ox;
+                if (tx >= 1 && tx <= 30) {
+                    int gx = clamp(baseX + tx - 3, 0, maxP.x);
+                    mediump vec4 a = vec4(-1.3852546e-01, -4.4418213e-01, 2.3319682e-02, 2.8870083e-02);
+                    if (((gx + 1) & 6) == 0) a += vec4(4.1477145e-03, 1.0596103e-03, -3.9926727e-04, -2.0813107e-04);
+                    if (by) a += vec4(4.2976318e-03, 5.2056825e-03, -3.4881799e-04, 8.1575323e-05);
+                    a += sY[ty + (-1)][tx + (-1)] * vec4(-2.6104638e-01, -1.3201394e+00, 1.6747727e-01, 2.2154123e-01);
+                    a += sY[ty + (-1)][tx + (0)] * vec4(1.5435582e-01, -2.7821770e-01, -1.5980722e-01, -4.4092417e-01);
+                    a += sY[ty + (-1)][tx + (1)] * vec4(-5.1205963e-01, -7.0607543e-02, 2.6276332e-01, 2.0706382e-01);
+                    a += sY[ty + (0)][tx + (-1)] * vec4(5.1402962e-01, 8.5690081e-01, 2.2420211e-01, -3.5588944e-01);
+                    a += sY[ty + (0)][tx + (0)] * vec4(-6.1735278e-01, 1.4839941e-01, -1.2592788e+00, 7.3547518e-01);
+                    a += sY[ty + (0)][tx + (1)] * vec4(-4.4454896e-01, 1.4493659e-01, -9.9005483e-02, -3.2082206e-01);
+                    a += sY[ty + (1)][tx + (-1)] * vec4(-2.3481846e-01, -3.1284732e-01, -3.6661167e-02, 1.1897787e-01);
+                    a += sY[ty + (1)][tx + (0)] * vec4(1.1479143e-01, -6.7624056e-01, 7.5816262e-01, -2.6153240e-01);
+                    a += sY[ty + (1)][tx + (1)] * vec4(-6.3253260e-01, 1.7975238e-01, 1.5276164e-01, 9.0903841e-02);
+                    sF[ty][tx] = pack4(max(a, vec4(0.0)) + 0.1 * min(a, vec4(0.0)));
+                }
+            }
+        }
+    }
+    barrier();
+
+    // Stage 1 (L1: 4->4): 28x28 inner pixels -> regs[4], barrier, overwrite sF
+    mediump vec4 rL1[4];
+    bool validL1[4];
+    for (int q = 0; q < 4; ++q) {
+        int ty = ly + ((q >> 1) * 16);
+        int tx = lx + ((q & 1) * 16);
+        bool ok = (tx >= 2 && tx <= 29 && ty >= 2 && ty <= 29);
+        validL1[q] = ok;
+        if (ok) {
+            mediump vec4 acc = vec4(7.5518124e-02, 1.1891324e-01, -5.4411057e-02, -8.0530450e-04);
+            { mediump vec4 s = unpack4(sF[ty + (-1)][tx + (-1)]);
+              acc += s.x * vec4(3.7022281e-01, 4.7432873e-01, -4.8089129e-01, 2.1980500e-03);
+              acc += s.y * vec4(-3.4958202e-01, -4.3125746e-01, -6.6228122e-02, -1.2138208e-01);
+              acc += s.z * vec4(-2.1852151e-02, -3.8667254e-02, -2.2047727e-01, -8.8709503e-02);
+              acc += s.w * vec4(-2.2576068e-01, -3.2689738e-01, -1.7841427e-01, -1.3235986e-02);
+            }
+            { mediump vec4 s = unpack4(sF[ty + (-1)][tx + (0)]);
+              acc += s.x * vec4(5.1394832e-01, 1.8050049e-01, 5.4504341e-01, 2.4504940e-01);
+              acc += s.y * vec4(3.6442262e-01, 1.3662615e-01, 1.5714303e-01, 2.4328440e-02);
+              acc += s.z * vec4(-9.0267457e-02, -1.3106009e-01, 5.0782597e-01, -7.1000583e-02);
+              acc += s.w * vec4(-1.4997807e-01, -3.3062050e-01, -1.1441638e-01, 8.6726202e-03);
+            }
+            { mediump vec4 s = unpack4(sF[ty + (-1)][tx + (1)]);
+              acc += s.x * vec4(-5.7354379e-01, 8.0218041e-01, -1.8039285e-01, -3.1843862e-01);
+              acc += s.y * vec4(-2.7260298e-01, 5.1170774e-02, -1.3084397e-01, -7.3986821e-02);
+              acc += s.z * vec4(1.7756224e-02, 1.6509980e-01, 9.3286559e-03, -3.5725288e-02);
+              acc += s.w * vec4(-2.3381847e-01, -4.3724734e-02, -1.8414740e-01, -7.2293967e-02);
+            }
+            { mediump vec4 s = unpack4(sF[ty + (0)][tx + (-1)]);
+              acc += s.x * vec4(-5.0000286e-01, 2.3638910e-01, 5.2392602e-01, -5.1428163e-01);
+              acc += s.y * vec4(1.2341827e-01, -2.0896452e-02, -7.3086977e-01, -9.3034483e-02);
+              acc += s.z * vec4(-9.7470194e-02, -1.5856043e-01, -2.6507577e-01, -2.0224996e-01);
+              acc += s.w * vec4(-1.6903107e-01, -5.3749204e-01, 1.9124575e-01, -4.3081500e-02);
+            }
+            { mediump vec4 s = unpack4(sF[ty + (0)][tx + (0)]);
+              acc += s.x * vec4(1.3554244e-01, 1.1026646e-01, -1.8293007e-01, 1.2584341e-01);
+              acc += s.y * vec4(1.0381082e-01, 2.9963976e-01, -6.9537747e-01, 3.3978647e-01);
+              acc += s.z * vec4(-3.4413457e-01, 1.6583228e-01, 3.5417706e-01, 4.1815260e-01);
+              acc += s.w * vec4(2.0792717e-01, 3.7513283e-01, -6.1463166e-02, -1.0492097e-01);
+            }
+            { mediump vec4 s = unpack4(sF[ty + (0)][tx + (1)]);
+              acc += s.x * vec4(4.5191830e-01, -6.0348225e-01, 2.2323713e-01, 4.1979265e-01);
+              acc += s.y * vec4(-2.9158130e-01, 6.9242865e-01, 2.6538870e-01, 1.6866824e-01);
+              acc += s.z * vec4(-7.2430678e-02, -2.6233858e-01, -8.0336399e-02, -1.1429581e-02);
+              acc += s.w * vec4(-2.0607147e-01, -7.7838224e-01, 1.3033289e-01, -1.1176806e-01);
+            }
+            { mediump vec4 s = unpack4(sF[ty + (1)][tx + (-1)]);
+              acc += s.x * vec4(-1.6691443e-01, -4.7174785e-01, 3.4971473e-01, 4.3088484e-01);
+              acc += s.y * vec4(-2.3344111e-01, -7.0266090e-02, -1.7659609e-01, -9.1526562e-01);
+              acc += s.z * vec4(-4.0662084e-02, -7.5906105e-02, 1.3408802e-02, -2.2305878e-01);
+              acc += s.w * vec4(-1.0569648e-01, -3.9144289e-01, 1.1696453e-02, 4.9620278e-02);
+            }
+            { mediump vec4 s = unpack4(sF[ty + (1)][tx + (0)]);
+              acc += s.x * vec4(-2.1178025e-01, -1.4548167e+00, 2.1896017e-01, 2.7965313e-01);
+              acc += s.y * vec4(3.9966661e-01, 4.4899788e-02, 1.9845958e-01, 5.2420136e-02);
+              acc += s.z * vec4(6.0736392e-02, -2.0186643e-01, 3.0661944e-02, 2.7010712e-01);
+              acc += s.w * vec4(-3.1293201e-01, -5.0019562e-01, -2.7158076e-02, -4.1573595e-02);
+            }
+            { mediump vec4 s = unpack4(sF[ty + (1)][tx + (1)]);
+              acc += s.x * vec4(-1.0996703e-01, 1.4407015e-01, -1.4512500e-01, -2.5716025e-01);
+              acc += s.y * vec4(3.1047437e-01, 2.3927633e-01, -4.0466487e-02, 3.5860937e-02);
+              acc += s.z * vec4(-5.3496804e-02, -1.7026073e-01, 3.4492176e-03, -9.0392306e-02);
+              acc += s.w * vec4(-1.4979850e-01, 4.6533432e-02, -9.5193414e-03, 3.8696747e-02);
+            }
+            rL1[q] = max(acc, vec4(0.0)) + 0.1 * min(acc, vec4(0.0));
+        }
+    }
+    barrier();
+    for (int q = 0; q < 4; ++q) {
+        if (validL1[q]) {
+            int ty = ly + ((q >> 1) * 16);
+            int tx = lx + ((q & 1) * 16);
+            sF[ty][tx] = pack4(rL1[q]);
+        }
+    }
+    barrier();
+
+    // Stage 2 (L2: 4->1 + residual from sY): 26x26 inner pixels -> outY
+    for (int q = 0; q < 4; ++q) {
+        int ty = ly + ((q >> 1) * 16);
+        int tx = lx + ((q & 1) * 16);
+        if (tx >= 3 && tx <= 28 && ty >= 3 && ty <= 28) {
+            ivec2 p = ivec2(baseX + tx - 3, baseY + ty - 3);
+            if (p.x < pc.width && p.y < pc.height) {
+                mediump float res = 1.6023607e-04;
+                res += dot(unpack4(sF[ty + (-1)][tx + (-1)]), vec4(-2.5293346e-02, -9.5843961e-03, 6.4268929e-04, -3.7477273e-02));
+                res += dot(unpack4(sF[ty + (-1)][tx + (0)]), vec4(1.6130614e-01, -6.7877170e-04, 3.4634629e-03, -6.2071078e-02));
+                res += dot(unpack4(sF[ty + (-1)][tx + (1)]), vec4(-5.2934095e-02, -1.3330902e-03, -4.2757555e-03, 7.0358538e-03));
+                res += dot(unpack4(sF[ty + (0)][tx + (-1)]), vec4(2.2719750e-02, 5.1190138e-02, 3.3577666e-02, -1.4131307e-02));
+                res += dot(unpack4(sF[ty + (0)][tx + (0)]), vec4(-2.3454103e-01, -2.2337954e-02, 4.8958756e-02, 1.9448598e-01));
+                res += dot(unpack4(sF[ty + (0)][tx + (1)]), vec4(7.0777982e-02, 2.9153551e-03, -1.9630487e-03, -1.2366862e-01));
+                res += dot(unpack4(sF[ty + (1)][tx + (-1)]), vec4(1.1545674e-02, -4.6924256e-02, 8.4104706e-03, 2.5413036e-03));
+                res += dot(unpack4(sF[ty + (1)][tx + (0)]), vec4(5.1628344e-02, 2.5988705e-02, -1.6807368e-01, 6.8451167e-04));
+                res += dot(unpack4(sF[ty + (1)][tx + (1)]), vec4(9.9308509e-03, -1.1440166e-02, 1.0929547e-01, -3.7904880e-03));
+                highp float outVal = clamp(sY[ty][tx] + pc.factor * res, 0.0, 1.0);
+                imageStore(outY, p, vec4(outVal, 0.0, 0.0, 1.0));
+            }
+        }
+    }
+}

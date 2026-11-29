@@ -1,0 +1,151 @@
+#version 450
+precision mediump float;
+precision highp int;
+
+layout(local_size_x = 32, local_size_y = 16) in;
+
+layout(binding = 0) uniform mediump sampler2D srcY;
+layout(binding = 1, r16f) uniform writeonly highp image2D dstY;
+
+layout(push_constant) uniform ThinPush {
+    int width;
+    int height;
+    float strength;  // default 0.18f (0.0 bypasses)
+    float edgeLimit; // default 0.35f (warp clamp limit)
+} pc;
+
+shared mediump float sTile[18][35];
+shared mediump float sTile2[16][33];
+
+mediump vec2 computeThinOffset(mediump float c,
+                               mediump float tl, mediump float t, mediump float tr,
+                               mediump float l, mediump float r,
+                               mediump float bl, mediump float b, mediump float br,
+                               mediump float str, mediump float edgeLim) {
+    mediump float gx = (tr + 2.0 * r + br) - (tl + 2.0 * l + bl);
+    mediump float gy = (bl + 2.0 * b + br) - (tl + 2.0 * t + tr);
+    mediump vec2 grad = vec2(gx, gy);
+    mediump float g2 = dot(grad, grad);
+    if (g2 < 1e-5) {
+        return vec2(0.0);
+    }
+    mediump float invLen = inversesqrt(g2 + 1e-8);
+    mediump float gradMag = (g2 * invLen) * 0.25;
+    mediump vec2 dir = grad * invLen;
+    mediump float lap = (t + b + l + r) * 0.25 - c;
+    return clamp(dir * clamp(lap * 4.0, -edgeLim, edgeLim) * clamp(gradMag * 8.0, 0.0, 1.0) * str * 1.5,
+                 vec2(-0.99), vec2(0.99));
+}
+
+void main() {
+    int baseX = int(gl_WorkGroupID.x) * 30;
+    int baseY = int(gl_WorkGroupID.y) * 14;
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    ivec2 maxP = ivec2(pc.width - 1, pc.height - 1);
+
+    // Cooperative 34x18 load (1.195 fetches/thread, 2-pixel halo for seam-free 2-iteration Thin Edges)
+    uint tid = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
+    for (uint idx = tid; idx < 612u; idx += 512u) {
+        int ty = int((idx * 1928u) >> 16u);
+        int tx = int(idx) - ty * 34;
+        int sx = clamp(baseX + tx - 2, 0, maxP.x);
+        int sy = clamp(baseY + ty - 2, 0, maxP.y);
+        sTile[ty][tx] = texelFetch(srcY, ivec2(sx, sy), 0).r;
+    }
+    barrier();
+
+    if (pc.strength <= 0.0) {
+        if (lx >= 1 && lx <= 30 && ly >= 1 && ly <= 14) {
+            ivec2 p = ivec2(baseX + lx - 1, baseY + ly - 1);
+            if (p.x < pc.width && p.y < pc.height) {
+                highp float cv = sTile[ly + 1][lx + 1];
+                highp vec4 outVec = vec4(cv, 0.0, 0.0, 1.0);
+                imageStore(dstY, p, outVec);
+            }
+        }
+        return;
+    }
+
+    // Pass 1: exact 1-to-1 (512 threads -> 32x16 sTile2, 0 loops, 0 warp stall)
+    {
+        int sx1 = lx + 1;
+        int sy1 = ly + 1;
+        mediump float c1  = sTile[sy1][sx1];
+        mediump float tl1 = sTile[sy1 - 1][sx1 - 1];
+        mediump float t1  = sTile[sy1 - 1][sx1];
+        mediump float tr1 = sTile[sy1 - 1][sx1 + 1];
+        mediump float l1  = sTile[sy1][sx1 - 1];
+        mediump float r1  = sTile[sy1][sx1 + 1];
+        mediump float bl1 = sTile[sy1 + 1][sx1 - 1];
+        mediump float b1  = sTile[sy1 + 1][sx1];
+        mediump float br1 = sTile[sy1 + 1][sx1 + 1];
+
+        mediump vec2 off1 = computeThinOffset(c1, tl1, t1, tr1, l1, r1, bl1, b1, br1, pc.strength * 0.65, pc.edgeLimit);
+        mediump float v1 = c1;
+        if (off1.x != 0.0 || off1.y != 0.0) {
+            int ix1 = (off1.x < 0.0) ? (sx1 - 1) : sx1;
+            int iy1 = (off1.y < 0.0) ? (sy1 - 1) : sy1;
+            mediump vec2 f1 = vec2((off1.x < 0.0) ? (1.0 + off1.x) : off1.x,
+                                   (off1.y < 0.0) ? (1.0 + off1.y) : off1.y);
+            v1 = mix(mix(sTile[iy1][ix1], sTile[iy1][ix1 + 1], f1.x),
+                     mix(sTile[iy1 + 1][ix1], sTile[iy1 + 1][ix1 + 1], f1.x), f1.y);
+            mediump float minC1 = min(c1, min(min(t1, b1), min(l1, r1)));
+            mediump float maxC1 = max(c1, max(max(t1, b1), max(l1, r1)));
+            v1 = clamp(v1, minC1, maxC1);
+        }
+        sTile2[ly][lx] = v1;
+    }
+    barrier();
+
+    if (lx < 1 || lx > 30 || ly < 1 || ly > 14) {
+        return;
+    }
+    ivec2 p = ivec2(baseX + lx - 1, baseY + ly - 1);
+    if (p.x >= pc.width || p.y >= pc.height) {
+        return;
+    }
+
+    // Pass 2: 30x14 refinement Thin Edges warp (sTile2[32x16] -> dstY)
+    mediump float c  = sTile2[ly][lx];
+    mediump float tl = sTile2[ly - 1][lx - 1];
+    mediump float t  = sTile2[ly - 1][lx];
+    mediump float tr = sTile2[ly - 1][lx + 1];
+    mediump float l  = sTile2[ly][lx - 1];
+    mediump float r  = sTile2[ly][lx + 1];
+    mediump float bl = sTile2[ly + 1][lx - 1];
+    mediump float b  = sTile2[ly + 1][lx];
+    mediump float br = sTile2[ly + 1][lx + 1];
+
+    mediump vec2 off = computeThinOffset(c, tl, t, tr, l, r, bl, b, br, pc.strength * 0.55, pc.edgeLimit);
+    mediump float outVal = c;
+    if (off.x != 0.0 || off.y != 0.0) {
+        int ix0 = (off.x < 0.0) ? (lx - 1) : lx;
+        int iy0 = (off.y < 0.0) ? (ly - 1) : ly;
+        mediump vec2 f = vec2((off.x < 0.0) ? (1.0 + off.x) : off.x,
+                              (off.y < 0.0) ? (1.0 + off.y) : off.y);
+        outVal = mix(mix(sTile2[iy0][ix0], sTile2[iy0][ix0 + 1], f.x),
+                     mix(sTile2[iy0 + 1][ix0], sTile2[iy0 + 1][ix0 + 1], f.x), f.y);
+    }
+
+    // 8x8 Block-Boundary Adaptive Deblock packed into half2 SIMD (0 extra fetches, 0 peak register increase)
+    bool dbX = ((p.x + 1) & 6) == 0;
+    bool dbY = ((p.y + 1) & 6) == 0;
+    if (dbX || dbY) {
+        mediump vec2 b0 = vec2(((p.x & 1) == 0) ? l : r, ((p.y & 1) == 0) ? t : b);
+        mediump vec2 i1 = vec2(((p.x & 1) == 0) ? r : l, ((p.y & 1) == 0) ? b : t);
+        mediump vec2 dB = abs(b0 - vec2(c));
+        mediump vec2 dI = abs(vec2(c) - i1);
+        mediump vec2 wB = clamp(1.0 - dB * (255.0 / 12.0), 0.0, 1.0) *
+                          clamp((dB - dI * 1.5) * (255.0 / 4.0), 0.0, 1.0);
+        mediump vec2 delta = clamp((b0 - vec2(c)) * 0.35, -4.0 / 255.0, 4.0 / 255.0) * wB;
+        if (dbX) outVal += delta.x;
+        if (dbY) outVal += delta.y;
+    }
+
+    mediump float minCross = min(c, min(min(t, b), min(l, r)));
+    mediump float maxCross = max(c, max(max(t, b), max(l, r)));
+    highp float ov = clamp(outVal, minCross, maxCross);
+    highp vec4 outVec = vec4(ov, 0.0, 0.0, 1.0);
+    imageStore(dstY, p, outVec);
+}

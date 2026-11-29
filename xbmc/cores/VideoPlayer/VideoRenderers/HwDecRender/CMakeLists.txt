@@ -47,9 +47,17 @@ endif()
 
 if(CORE_SYSTEM_NAME STREQUAL android)
   list(APPEND SOURCES RendererMediaCodec.cpp
-                      RendererMediaCodecSurface.cpp)
+                      RendererMediaCodecSurface.cpp
+                      MediaCodecVulkanSlotTracker.cpp)
   list(APPEND HEADERS RendererMediaCodec.h
-                      RendererMediaCodecSurface.h)
+                      RendererMediaCodecSurface.h
+                      MediaCodecVulkanSlotTracker.h)
+  if(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+    list(APPEND SOURCES MediaCodecVulkanVideoBuffer.cpp
+                        RendererMediaCodecVulkan.cpp)
+    list(APPEND HEADERS MediaCodecVulkanVideoBuffer.h
+                        RendererMediaCodecVulkan.h)
+  endif()
 endif()
 
 if("gbm" IN_LIST CORE_PLATFORM_NAME_LC OR "wayland" IN_LIST CORE_PLATFORM_NAME_LC)
@@ -79,4 +87,8 @@ endif()
 # with ENABLE_VDPAU=OFF and ENABLE_VAAPI=OFF
 if(SOURCES)
   core_add_library(videorenderers_hwdec)
+  if(CORE_SYSTEM_NAME STREQUAL android AND KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+    target_compile_definitions(videorenderers_hwdec PRIVATE KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+    target_link_libraries(videorenderers_hwdec PRIVATE android log mediandk vulkan)
+  endif()
 endif()

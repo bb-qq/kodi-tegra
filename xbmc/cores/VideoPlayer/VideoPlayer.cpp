@@ -51,6 +51,8 @@
 #include "settings/AdvancedSettings.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
+#include "settings/lib/Setting.h"
+#include "settings/lib/SettingsManager.h"
 #include "threads/SingleLock.h"
 #include "utils/FontUtils.h"
 #include "utils/StreamDetails.h"
@@ -808,10 +810,20 @@ CVideoPlayer::CVideoPlayer(IPlayerCallback& callback)
   m_bCloseRequest = false;
   if (auto system = CServiceBroker::GetWinSystem(); system != nullptr)
     system->Register(this);
+  if (const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings())
+  {
+    if (auto* settingsManager = settings->GetSettingsManager())
+      settingsManager->RegisterCallback(this, {CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALER});
+  }
 }
 
 CVideoPlayer::~CVideoPlayer()
 {
+  if (const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings())
+  {
+    if (auto* settingsManager = settings->GetSettingsManager())
+      settingsManager->UnregisterCallback(this);
+  }
   if (auto system = CServiceBroker::GetWinSystem(); system != nullptr)
     system->Unregister(this);
 
@@ -822,6 +834,14 @@ CVideoPlayer::~CVideoPlayer()
   {
     CThread::Sleep(10ms);
   }
+}
+
+void CVideoPlayer::OnSettingChanged(const std::shared_ptr<const CSetting>& setting)
+{
+  if (!setting || !IsPlaying())
+    return;
+  if (setting->GetId() == CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALER)
+    m_messenger.Put(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_REOPEN_VIDEOSTREAM));
 }
 
 bool CVideoPlayer::OpenFile(const CFileItem& file, const CPlayerOptions &options)
@@ -3462,6 +3482,27 @@ void CVideoPlayer::HandleMessages()
           OpenStream(m_CurrentVideo, st.demuxerId, st.id, st.source);
           CDVDMsgPlayerSeek::CMode mode;
           mode.time = (int)GetUpdatedTime();
+          mode.backward = true;
+          mode.accurate = true;
+          mode.trickplay = true;
+          mode.sync = true;
+          m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));
+        }
+      }
+    }
+    else if (pMsg->IsType(CDVDMsg::PLAYER_REOPEN_VIDEOSTREAM))
+    {
+      if (m_CurrentVideo.id >= 0 && m_CurrentVideo.source != STREAM_SOURCE_NONE)
+      {
+        const int64_t demuxerId = m_CurrentVideo.demuxerId;
+        const int id = m_CurrentVideo.id;
+        const int source = m_CurrentVideo.source;
+        CloseStream(m_CurrentVideo, false);
+        m_renderManager.Flush(true, false);
+        if (OpenStream(m_CurrentVideo, demuxerId, id, source))
+        {
+          CDVDMsgPlayerSeek::CMode mode;
+          mode.time = static_cast<int>(GetUpdatedTime());
           mode.backward = true;
           mode.accurate = true;
           mode.trickplay = true;

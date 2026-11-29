@@ -20,6 +20,9 @@
 #include "cores/VideoPlayer/Process/android/ProcessInfoAndroid.h"
 #include "cores/VideoPlayer/VideoRenderers/HwDecRender/RendererMediaCodec.h"
 #include "cores/VideoPlayer/VideoRenderers/HwDecRender/RendererMediaCodecSurface.h"
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+#include "cores/VideoPlayer/VideoRenderers/HwDecRender/RendererMediaCodecVulkan.h"
+#endif
 #include "guilib/DispResource.h"
 #include "rendering/gles/ScreenshotSurfaceGLES.h"
 #include "settings/DisplaySettings.h"
@@ -83,6 +86,9 @@ bool CWinSystemAndroid::InitWindowSystem()
   RETRO::CRPProcessInfoAndroid::RegisterRendererFactory(new RETRO::CRendererFactoryFBO);
   CRendererMediaCodec::Register();
   CRendererMediaCodecSurface::Register();
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+  CRendererMediaCodecVulkan::Register();
+#endif
   ADDON::Interface_Android::Register();
   DRM::CMediaDrmCryptoSession::Register();
   VIDEOPLAYER::CProcessInfoAndroid::Register();

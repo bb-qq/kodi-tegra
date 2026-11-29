@@ -13,6 +13,7 @@
 #include "addons/Skin.h"
 #include "application/ApplicationComponents.h"
 #include "application/ApplicationPlayer.h"
+#include "cores/VideoSettings.h"
 #include "dialogs/GUIDialogYesNo.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
@@ -83,6 +84,36 @@ void CGUIDialogVideoSettings::OnSettingChanged(const std::shared_ptr<const CSett
     CVideoSettings vs = appPlayer->GetVideoSettings();
     vs.m_InterlaceMethod = static_cast<EINTERLACEMETHOD>(std::static_pointer_cast<const CSettingInt>(setting)->GetValue());
     appPlayer->SetVideoSettings(vs);
+  }
+  else if (settingId == CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALER)
+  {
+    const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+    if (settings)
+    {
+      settings->SetBool(CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALER,
+                        std::static_pointer_cast<const CSettingBool>(setting)->GetValue());
+      settings->Save();
+    }
+  }
+  else if (settingId == CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALERPRESET)
+  {
+    const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+    if (settings)
+    {
+      settings->SetInt(CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALERPRESET,
+                       std::static_pointer_cast<const CSettingInt>(setting)->GetValue());
+      settings->Save();
+    }
+  }
+  else if (settingId == CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALERMODE)
+  {
+    const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+    if (settings)
+    {
+      settings->SetInt(CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALERMODE,
+                       std::static_pointer_cast<const CSettingInt>(setting)->GetValue());
+      settings->Save();
+    }
   }
   else if (settingId == SETTING_VIDEO_SCALINGMETHOD)
   {
@@ -371,6 +402,57 @@ void CGUIDialogVideoSettings::InitializeSettings()
     AddSpinner(groupVideo, SETTING_VIDEO_INTERLACEMETHOD, 16038, SettingLevel::Basic, static_cast<int>(method), entries);
   }
 
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  const bool hasAdvancedUpscaler =
+      settings && settings->GetSetting(CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALER) != nullptr;
+  if (hasAdvancedUpscaler)
+  {
+    AddToggle(groupVideo, CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALER, 39220,
+              SettingLevel::Basic,
+              settings->GetBool(CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALER), false, true,
+              39221);
+
+    entries.clear();
+    entries.emplace_back(16316, VS_ADVANCEDUPSCALER_AUTO);
+    entries.emplace_back(39231, VS_ADVANCEDUPSCALER_NATIVE);
+    entries.emplace_back(738, VS_ADVANCEDUPSCALER_NORMAL);
+    entries.emplace_back(13508, VS_ADVANCEDUPSCALER_HIGH);
+    entries.emplace_back(39224, VS_ADVANCEDUPSCALER_EXTRA_HIGH);
+
+    CSettingDependency dependencyAdvancedUpscalerEnabled(SettingDependencyType::Enable,
+                                                         GetSettingsManager());
+    dependencyAdvancedUpscalerEnabled.And()->Add(std::make_shared<CSettingDependencyCondition>(
+        CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALER, "true",
+        SettingDependencyOperator::Equals, false, GetSettingsManager()));
+    SettingDependencies depsAdvancedUpscalerEnabled;
+    depsAdvancedUpscalerEnabled.push_back(dependencyAdvancedUpscalerEnabled);
+
+    std::shared_ptr<CSettingInt> settingAdvancedUpscalerPreset = AddSpinner(
+        groupVideo, CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALERPRESET, 39222,
+        SettingLevel::Basic,
+        settings->GetInt(CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALERPRESET), entries, false,
+        true, 39223);
+    if (settingAdvancedUpscalerPreset)
+      settingAdvancedUpscalerPreset->SetDependencies(depsAdvancedUpscalerEnabled);
+
+    entries.clear();
+    const int activeContentMode = AdvancedUpscalerActiveContentMode().load(std::memory_order_relaxed);
+    const int autoModeLabel = (activeContentMode == VS_ADVANCEDUPSCALERMODE_ANIME)   ? 39229
+                              : (activeContentMode == VS_ADVANCEDUPSCALERMODE_MOVIE) ? 39230
+                                                                                     : 16316;
+    entries.emplace_back(autoModeLabel, VS_ADVANCEDUPSCALERMODE_AUTO);
+    entries.emplace_back(39227, VS_ADVANCEDUPSCALERMODE_ANIME);
+    entries.emplace_back(39228, VS_ADVANCEDUPSCALERMODE_MOVIE);
+
+    std::shared_ptr<CSettingInt> settingAdvancedUpscalerMode = AddSpinner(
+        groupVideo, CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALERMODE, 39225,
+        SettingLevel::Basic,
+        settings->GetInt(CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALERMODE), entries, false,
+        true, 39226);
+    if (settingAdvancedUpscalerMode)
+      settingAdvancedUpscalerMode->SetDependencies(depsAdvancedUpscalerEnabled);
+  }
+
   entries.clear();
   entries.emplace_back(16301, VS_SCALINGMETHOD_NEAREST);
   entries.emplace_back(16302, VS_SCALINGMETHOD_LINEAR);
@@ -401,7 +483,20 @@ void CGUIDialogVideoSettings::InitializeSettings()
       it = entries.erase(it);
   }
 
-  AddSpinner(groupVideo, SETTING_VIDEO_SCALINGMETHOD, 16300, SettingLevel::Basic, static_cast<int>(videoSettings.m_ScalingMethod), entries);
+  std::shared_ptr<CSettingInt> settingScalingMethod =
+      AddSpinner(groupVideo, SETTING_VIDEO_SCALINGMETHOD, 16300, SettingLevel::Basic,
+                 static_cast<int>(videoSettings.m_ScalingMethod), entries);
+  if (settingScalingMethod && hasAdvancedUpscaler)
+  {
+    CSettingDependency dependencyAdvancedUpscalerDisabled(SettingDependencyType::Enable,
+                                                          GetSettingsManager());
+    dependencyAdvancedUpscalerDisabled.And()->Add(std::make_shared<CSettingDependencyCondition>(
+        CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALER, "false",
+        SettingDependencyOperator::Equals, false, GetSettingsManager()));
+    SettingDependencies depsAdvancedUpscalerDisabled;
+    depsAdvancedUpscalerDisabled.push_back(dependencyAdvancedUpscalerDisabled);
+    settingScalingMethod->SetDependencies(depsAdvancedUpscalerDisabled);
+  }
 
   AddVideoStreams(groupVideoStream, SETTING_VIDEO_STREAM);
 

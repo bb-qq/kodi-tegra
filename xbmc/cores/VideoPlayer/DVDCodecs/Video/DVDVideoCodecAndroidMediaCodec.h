@@ -11,6 +11,9 @@
 #include "DVDStreamInfo.h"
 #include "DVDVideoCodec.h"
 #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+#include "settings/lib/ISettingCallback.h"
+#endif
 #include "threads/SingleLock.h"
 #include "threads/Thread.h"
 #include "utils/Geometry.h"
@@ -18,6 +21,8 @@
 #include "platform/android/activity/JNIXBMCVideoView.h"
 
 #include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <deque>
 #include <memory>
 #include <utility>
@@ -40,6 +45,9 @@ class CBitstreamConverter;
 struct mpeg2_sequence;
 
 class CMediaCodecVideoBufferPool;
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+class CMediaCodecVulkanVideoBufferPool;
+#endif
 
 class CMediaCodecVideoBuffer : public CVideoBuffer
 {
@@ -107,7 +115,12 @@ private:
   std::vector<int> m_freeBuffers;
 };
 
-class CDVDVideoCodecAndroidMediaCodec : public CDVDVideoCodec, public CJNISurfaceHolderCallback
+class CDVDVideoCodecAndroidMediaCodec : public CDVDVideoCodec,
+                                        public CJNISurfaceHolderCallback
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+  ,
+                                        public ISettingCallback
+#endif
 {
 public:
   CDVDVideoCodecAndroidMediaCodec(CProcessInfo& processInfo, bool surface_render = false);
@@ -135,7 +148,7 @@ protected:
   std::vector<uint8_t> GetHDRStaticMetadata();
   bool ConfigureMediaCodec(void);
   int GetOutputPicture(void);
-  void ConfigureOutputFormat(CJNIMediaFormat& mediaformat);
+  void ConfigureOutputFormat(CJNIMediaFormat& mediaformat, bool provisional = false);
   void UpdateFpsDuration();
 
   // surface handling functions
@@ -160,6 +173,34 @@ protected:
   std::shared_ptr<CJNISurfaceTexture> m_surfaceTexture;
   std::shared_ptr<CDVDMediaCodecOnFrameAvailable> m_frameAvailable;
   std::shared_ptr<CMediaCodecVideoBufferPool> m_videoBufferPool;
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+  enum class VulkanOutputFormatState
+  {
+    Unknown,
+    Validated,
+    Rejected
+  };
+
+  bool IsVulkanVideoPathEligible() const;
+  void UpdateAdvancedUpscalerPreset();
+  void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
+
+  std::shared_ptr<CMediaCodecVulkanVideoBufferPool> m_vulkanVideoBufferPool;
+  std::string m_videoPathRequest;
+  std::string m_videoPathReason;
+  bool m_advancedUpscalerRequested{false};
+  bool m_useVulkanVideoPath{false};
+  bool m_registeredUpscalerPresetCallback{false};
+  std::atomic<bool> m_vulkanPresetDirty{false};
+  int m_lastVulkanEffectiveContentMode{0};
+  VulkanOutputFormatState m_vulkanOutputFormatState{VulkanOutputFormatState::Unknown};
+  bool m_releasedPreviousVideoBuffer{false};
+  std::vector<uint64_t> m_vulkanImageAcquireWallNs;
+  std::vector<uint64_t> m_vulkanProcessSubmitWaitWallNs;
+  uint64_t m_vulkanTimingFrames{0};
+  std::chrono::steady_clock::time_point m_vulkanSlotWaitStart{};
+  bool m_loggedVulkanSlotWait{false};
+#endif
 
   uint32_t m_OutputDuration = 0, m_fpsDuration = 0;
   int64_t m_lastPTS = -1;

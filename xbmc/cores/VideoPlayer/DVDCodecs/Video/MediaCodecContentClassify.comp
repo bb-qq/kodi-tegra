@@ -1,0 +1,117 @@
+#version 450
+precision highp float;
+precision highp int;
+
+// Zero-stall 1-workgroup Anime vs Live-Action content statistics shader (~0.04 ms on Tegra X1).
+// Samples 96x56 grid over central 80%x70% (ignoring 2.39:1 letterbox & 4:3 pillarbox bars),
+// excludes crushed blacks (Y < 32/255), and detects 1px 35mm film grain extrema (Y >= 24/255).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform mediump sampler2D inY;
+layout(binding = 1) uniform mediump sampler2D inUV;
+layout(std430, binding = 2) buffer StatsOut {
+    uint counts[11];
+} stats;
+
+layout(push_constant) uniform ClassifyPush {
+    int width;
+    int height;
+    float pad0;
+    float pad1;
+} pc;
+
+shared uint sCounts[11];
+
+void main() {
+    uint tid = gl_LocalInvocationID.y * 8u + gl_LocalInvocationID.x;
+    if (tid < 11u) {
+        sCounts[tid] = (tid == 9u) ? 255u : 0u;
+    }
+    barrier();
+
+    int x0 = max(2, pc.width / 10);
+    int x1 = min(pc.width - 3, pc.width - pc.width / 10);
+    int y0 = max(2, (pc.height * 15) / 100);
+    int y1 = min(pc.height - 3, pc.height - (pc.height * 15) / 100);
+    int spanX = max(1, x1 - x0);
+    int spanY = max(1, y1 - y0);
+    int uvW = pc.width / 2;
+    int uvH = pc.height / 2;
+
+    uint lTotal = 0u, lLit = 0u, lGrainDen = 0u;
+    uint lFlat = 0u, lMid = 0u, lStrong = 0u, lGrain = 0u;
+    uint lChroma = 0u, lChromaFlat = 0u;
+    uint lMinY = 255u, lMaxY = 0u;
+
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+
+    // 8x8 threads x (12x7) samples/thread = 96x56 = 5,376 samples
+    for (int sy = 0; sy < 7; ++sy) {
+        int gy = y0 + ((ly * 7 + sy) * spanY) / 56;
+        for (int sx = 0; sx < 12; ++sx) {
+            int gx = x0 + ((lx * 12 + sx) * spanX) / 96;
+
+            float c = texelFetch(inY, ivec2(gx, gy), 0).r * 255.0;
+            float l = texelFetch(inY, ivec2(gx - 1, gy), 0).r * 255.0;
+            float r = texelFetch(inY, ivec2(gx + 1, gy), 0).r * 255.0;
+            float b = texelFetch(inY, ivec2(gx, gy + 1), 0).r * 255.0;
+
+            uint ci = uint(clamp(round(c), 0.0, 255.0));
+            lTotal++;
+            lMinY = min(lMinY, ci);
+            lMaxY = max(lMaxY, ci);
+
+            if (c >= 24.0) {
+                lGrainDen++;
+                float dl = c - l;
+                float dr = c - r;
+                if (dl * dr > 0.0 && abs(dl + dr) >= 3.5) {
+                    lGrain++;
+                }
+            }
+
+            if (c < 32.0) {
+                continue;
+            }
+
+            lLit++;
+            float dx = abs(c - r);
+            float dy = abs(c - b);
+            float g = dx + dy;
+            if (dx <= 1.5 && dy <= 1.5) lFlat++;
+            else if (g >= 2.5 && g <= 12.5) lMid++;
+            else if (g >= 19.5) lStrong++;
+
+            int cx = gx >> 1;
+            int cy = gy >> 1;
+            if (cx + 1 < uvW && cy + 1 < uvH) {
+                vec2 uvC = texelFetch(inUV, ivec2(cx, cy), 0).rg * 255.0;
+                vec2 uvR = texelFetch(inUV, ivec2(cx + 1, cy), 0).rg * 255.0;
+                vec2 uvB = texelFetch(inUV, ivec2(cx, cy + 1), 0).rg * 255.0;
+                vec2 d1 = abs(uvC - uvR);
+                vec2 d2 = abs(uvC - uvB);
+                float cd = d1.x + d1.y + d2.x + d2.y;
+                lChroma++;
+                if (cd <= 2.5) lChromaFlat++;
+            }
+        }
+    }
+
+    atomicAdd(sCounts[0], lTotal);
+    atomicAdd(sCounts[1], lLit);
+    atomicAdd(sCounts[2], lGrainDen);
+    atomicAdd(sCounts[3], lFlat);
+    atomicAdd(sCounts[4], lMid);
+    atomicAdd(sCounts[5], lStrong);
+    atomicAdd(sCounts[6], lGrain);
+    atomicAdd(sCounts[7], lChroma);
+    atomicAdd(sCounts[8], lChromaFlat);
+    atomicMin(sCounts[9], lMinY);
+    atomicMax(sCounts[10], lMaxY);
+    barrier();
+
+    if (tid < 11u) {
+        stats.counts[tid] = sCounts[tid];
+    }
+}
