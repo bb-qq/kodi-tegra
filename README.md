@@ -1,83 +1,107 @@
-![Kodi Logo](docs/resources/banner.png)
+<h1 align="center">Kodi Tegra</h1>
 
 <p align="center">
-  <strong>
-    <a href="https://kodi.tv/">website</a>
-    •
-    <a href="https://kodi.wiki/view/Main_Page">docs</a>
-    •
-    <a href="https://forum.kodi.tv/">community</a>
-    •
-    <a href="https://kodi.tv/addons">add-ons</a>
-  </strong>
+  <strong>Natural 4K upscaling, cleaner 10-bit output, and broader format support on NVIDIA SHIELD TV.</strong>
 </p>
 
 <p align="center">
-  <a href="LICENSE.md"><img alt="License" src="https://img.shields.io/badge/license-GPLv2-blue.svg?style=flat-square"></a>
-  <a href="https://docs.kodi.tv/"><img alt="Documentation" src="https://img.shields.io/badge/code-documented-brightgreen.svg?style=flat-square"></a>
-  <a href="https://github.com/xbmc/xbmc/pulls"><img alt="PRs Welcome" src="https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat-square"></a>
-  <a href="#how-to-contribute"><img alt="Contributions Welcome" src="https://img.shields.io/badge/contributions-welcome-brightgreen.svg?style=flat-square"></a>
-  <a href="http://jenkins.kodi.tv/"><img alt="Build" src="https://img.shields.io/badge/CI-jenkins-brightgreen.svg?style=flat-square"></a>
-  <a href="https://github.com/xbmc/xbmc/commits/master"><img alt="Commits" src="https://img.shields.io/github/commits-since/xbmc/xbmc/latest.svg?style=flat-square"></a>
+  An open-source Kodi fork built for the 64-bit NVIDIA SHIELD TV (2015 / 2017 / 2019 Pro).
 </p>
-
-<a href="https://play.google.com/store/apps/details?id=org.xbmc.kodi" target="_blank">
-  <img src="https://play.google.com/intl/en_us/badges/images/generic/en-play-badge.png" height="80"/>
-</a>
-
-<h1 align="center">
-  Welcome to Kodi Home Theater Software!
-</h1>
-
-Kodi is an award-winning **free and open source** software media player and entertainment hub for digital media. Available as a native application for **Android, Linux, BSD, macOS, iOS, tvOS and Windows operating systems**, Kodi runs on most common processor architectures.
-
-Created in 2003 by a group of like minded programmers, Kodi is a non-profit project run by the XBMC Foundation and developed by volunteers located around the world. More than 500 software developers have contributed to Kodi to date, and 100-plus translators have worked to expand its reach, making it available in more than 70 languages.
-
-While Kodi functions very well as a standard media player application for your computer, it has been designed to be the perfect companion for your HTPC. With its **beautiful interface and powerful skinning engine**, Kodi feels very natural to use from the couch with a remote control and is the ideal solution for your home theater.
-
-## Give your media the love it deserves
-Kodi can be used to play almost all popular audio and video formats around. It was designed for network playback, so you can stream your multimedia from anywhere in the house or directly from the internet using practically any protocol available.
-
-Point Kodi to your media and watch it **scan and automagically create a personalized library** complete with box covers, descriptions, and fanart. There are playlist and slideshow functions, a weather forecast feature and many audio visualizations. Once installed, your computer or HTPC will become a fully functional multimedia jukebox.
 
 <p align="center">
-  <img src="docs/resources/kodi.gif" alt="Kodi">
+  <a href="#getting-started"><img alt="Target: NVIDIA SHIELD TV" src="https://img.shields.io/badge/target-NVIDIA%20SHIELD%20TV-76B900?style=flat-square"></a>
+  <a href="#real-time-4k-upscaling"><img alt="Video: 10-bit Vulkan 4K Video" src="https://img.shields.io/badge/video-10--bit%20Vulkan%204K-AC162C?style=flat-square"></a>
+  <a href="LICENSE.md"><img alt="License: GPL-2.0-or-later" src="https://img.shields.io/badge/license-GPL--2.0--or--later-blue?style=flat-square"></a>
 </p>
 
-## Getting Started
-Kodi's developers work hard to make it support a large range of devices and operating systems. We provide final as well as development builds. To get started, head over to the **[downloads section](https://kodi.tv/download)** and simply select the platform that you want to install it on. A **[quick start guide](https://kodi.wiki/view/quick_start_guide)** to help you get acquainted with Kodi is available in our wiki.
+- **Natural, artifact-conscious 4K upscaling in 10-bit** for 720p and 1080p video, with dedicated **Anime** and **Live-Action** processing that switches automatically during playback.
+- **Built for home theater fidelity.** Outputs 10-bit video directly to SHIELD TV's hardware display layer to prevent dark-scene banding, preserves HDR10/HLG metadata and lossless HDMI audio passthrough, leaves Dolby Vision untouched on SHIELD TV's native path, and mutes system audio briefly during HDMI refresh-rate switches to avoid pop noise.
+- **Broader modern format support** on SHIELD TV: suitable 10-bit VP9 and 8-bit H.264 4:2:2 up to **4K 30 fps**, 10-bit AV1 up to **4K 24 fps**, and 10-bit H.264 4:2:2 up to **1080p 60 fps** — routed directly into the same 10-bit pipeline without hidden 8-bit downconversion.
 
-## How to Contribute
-Kodi is created by users for users and **we welcome every contribution**. There are no highly paid developers or poorly paid support personnel on the phones ready to take your call. There are only users who have seen a problem and done their best to fix it. This means Kodi will always need the contributions of users like you. How can you get involved?
+## Real-time 4K upscaling
 
-* **Coding:** Developers can help Kodi by **[fixing a bug](https://github.com/xbmc/xbmc/issues)**, adding new features, making our technology smaller and faster and making development easier for others. Kodi's codebase consists mainly of C++ with small parts written in a variety of coding languages. Our add-ons mainly consist of python and XML. For more information, please have a look at our **[contributing guide](docs/CONTRIBUTING.md)**.
-* **Helping users:** Our support process relies on enthusiastic contributors like you to help others get the most out of Kodi. The #1 priority is always answering questions in our **[support forums](https://forum.kodi.tv/)**. Everyday new people discover Kodi, and everyday they are virtually guaranteed to have questions.
-* **Localization:** Translate **[Kodi](https://kodi.weblate.cloud/projects/kodi-core/kodi-main/)**, **[add-ons, skins etc.](https://kodi.weblate.cloud/)** into your native language.
-* **Add-ons:** **[Add-ons](https://kodi.tv/addons)** are what make Kodi the most extensible and customizable entertainment hub available. **[Get started building an add-on](https://kodi.tv/create-an-addon)**.
-* **Documentation:** Kodi's **[wiki pages](https://kodi.wiki/)** are the hub for information about Kodi and surrounding ecosystem. Help make our documentation better by writing new content or correcting existing material.
+![The same rooftop crop with standard scaling on the left and Live Action Extra High on the right](docs/resources/kodi-tegra-upscaling.webp)
 
-**Not enough free time?** No problem! There are other ways to help Kodi.
+*Left: standard GPU scaling. Right: Kodi Tegra's **Live Action Extra High** shader preset (both rendered from the same 1080p 24 fps frame of [Sintel](https://durian.blender.org/download/) © Blender Foundation, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), using the Windows shader build for side-by-side capture).*
 
-* **Spread the word:** Share Kodi with the world! Tell your friends and family about how Kodi creates an amazing entertainment experience. Stay up to date on the latest stories about Kodi reading our **[news](https://kodi.tv/blog)** section, follow us on **[Twitter](https://twitter.com/koditv)** and **[Facebook](https://www.facebook.com/XBMC/)**, or **star Kodi's repo** if you want to follow development.
-* **Donate:** We are always happy to receive a **[donation](https://kodi.tv/contribute/donate)**. Donations are typically used for travel to attend conferences, any necessary paperwork and legal fees, and the yearly XBMC Foundation Developers Conference, where a great deal of coding and planning for the following year occurs. Donations may also be used to purchase necessary hardware and licenses for developers, along with t-shirts, stickers, and other accessories for conferences.
-* **Buy Kodi merchandise:** Purchasing Kodi gear helps just as much as a donation, and you get something in return! Checkout our **[store](https://kodi.tv/store)** for Kodi branded gear. We regularly add new products so check back often.
+### How it differs from SHIELD TV's built-in AI Upscaling
 
-## Building
-Kodi uses CMake as its building system but instructions are highly dependent on your operating system and target platform. Fortunately **[we've got you covered](docs/README.md)**.
+NVIDIA's built-in AI Upscaling (2019 models only) uses a neural network that can look punchy at a glance, but home theater enthusiasts often disable it because it tends to add bright edge halos, make skin and fine textures look overly digital, and sharpen film grain or compression noise instead of cleaning it up — while treating anime and live action the same way.
 
-## Acknowledgements
-Kodi couldn't exist without
+Kodi Tegra takes a different approach closer in spirit to classic home-theater video renderers:
 
-* All the **[contributors](https://github.com/xbmc/xbmc/graphs/contributors)**. Big or small a change, it does make a difference.
-* All the developers that write the fantastic **software and libraries** that Kodi uses. We stand on the shoulders of giants.
-* Our **[fantastic community](https://forum.kodi.tv/)** for the never ending support, inspiration, feedback, and for keeping us on our toes when we screw up!
-* **[Our sponsors](https://kodi.tv/sponsors)**. Without them, keeping a huge project like this alive would be next to impossible.
+- **Signal-processing-based, not AI hallucination.** Rather than guessing synthetic detail, deterministic multi-pass Vulkan shaders clean up banding, compression noise, and ringing *before* refining edges, keeping film grain and natural texture intact.
+- **Separate Anime and Live-Action pipelines.** **Auto** content mode analyzes the picture in real time and switches cleanly between line-art refinement for animation and natural detail reconstruction for film and live action.
+- **Direct 10-bit output.** Frames are sent in 10-bit directly to SHIELD TV's hardware overlay (bypassing Android's compositor) to keep sky gradients and dark shadows smooth.
+- **Works on every 64-bit SHIELD TV.** 2015, 2017, and 2019 Pro models all get the exact same upscaling quality.
 
-## License
-Kodi is **[GPLv2 licensed](LICENSE.md)**. You may use, distribute and copy it under the license terms.
+### Frame-rate-aware quality presets
 
-<a href="https://github.com/xbmc/xbmc/graphs/contributors"><img src="https://forthebadge.com/images/badges/built-by-developers.svg" height="25"></a>
-<a href="https://github.com/xbmc/xbmc"><img src="https://forthebadge.com/images/badges/certified-cousin-terio.svg" height="25"></a>
-<a href="https://github.com/xbmc/xbmc"><img src="https://forthebadge.com/images/badges/approved-by-george-costanza.svg" height="25"></a>
-<a href="https://kodi.tv/download"><img src="https://forthebadge.com/images/badges/check-it-out.svg" height="25"></a>
-<a href="https://github.com/xbmc/xbmc"><img src="https://forthebadge.com/images/badges/winter-is-coming.svg" height="25"></a>
+Because slower frame rates allow more processing time per frame (16.7 ms at 60 fps, 33.3 ms at 30 fps, 41.7 ms at 24 fps), **Auto** quality automatically chooses the best preset for each video:
+
+- **Normal (60 fps)**: Fast 4K upscaling with debanding and subtle detail enhancement.
+- **High (30 fps)**: Stronger compression cleanup, halo reduction, and dedicated anime line refinement or live-action super-resolution.
+- **Extra High (24 fps)**: Full multi-pass edge and detail refinement for films and 24p anime, with an automatic safety step-down if a demanding scene spikes GPU load.
+- **Native**: Outputs 10-bit video at its original resolution without upscaling — ideal if you prefer your TV's or SHIELD's own hardware scaler, or want minimal GPU load.
+
+Native 4K sources (UHD Blu-ray HDR10, HLG broadcasts, and 4K SDR) receive light, grain-safe deblocking and mosquito-noise reduction while preserving HDR10/HLG metadata. Dolby Vision streams automatically bypass the Vulkan path and use SHIELD TV's native decoder.
+
+Pressing **`O`** (Player Process Info) during playback shows the active preset, detected content mode, and live GPU frame time.
+
+## Play more modern formats smoothly
+
+SHIELD TV lacks hardware decoding for AV1, 10-bit VP9 (Profile 2 / YouTube HDR), and H.264 4:2:2. Kodi Tegra compiles Kodi, FFmpeg, and dav1d specifically for SHIELD TV's Cortex-A57 CPU, eliminates hidden 8-bit CPU format conversions on 10-bit and 4:2:2 video, and tunes multi-threading for 4K VP9 and AV1.
+
+- **4K 10-bit VP9**: Plays suitable files up to **4K 30 fps** using wavefront slice threading.
+- **4K 10-bit AV1**: Plays suitable files up to **4K 24 fps**. Above 1080p, dav1d skips visually minor post-filters on non-reference frames and chroma CDEF while keeping luma and reference frames intact.
+- **H.264 4:2:2 & Hi10P**: Suitable 4:2:2 sources play at up to **4K 30 fps** in 8-bit and **1080p 60 fps** in 10-bit (use **20 fps** as a guideline for 4K 10-bit 4:2:2). Hi10P (10-bit 4:2:0) is also supported.
+
+Software-decoded 720p/1080p 4:2:0 video uses the same 4K Vulkan upscaling presets as hardware-decoded video, while 4K software-decoded video (in Auto mode) and 4:2:2 sources automatically use the lightweight **Native** 10-bit output path to preserve chroma fidelity and keep CPU/GPU headroom high.
+
+### Measured on NVIDIA SHIELD TV (2015, Tegra X1)
+
+| Workload | Measured Performance |
+| --- | --- |
+| 1080p → 4K GPU upscaling (`Normal` / `High` / `Extra High`) | **12.3 ms** / **19.1–25.6 ms** / **34.3–35.7 ms** *(frame budgets: 16.7 / 33.3 / 41.7 ms)* |
+| 1080p AV1 software decode (8-bit / 10-bit) | **129.7 fps** / **99.8 fps** |
+| 4K 10-bit AV1 software decode (8.5 Mbps / 16 Mbps) | **29.0 fps** / **26.1 fps** *(27.4 / 24.7 fps under playback load)* |
+| 4K 10-bit VP9 Profile 2 software decode (14.7 Mbps) | **30.2 fps** |
+| 4K 8-bit H.264 4:2:2 software decode (12.0 Mbps) | **33.7 fps** |
+| 1080p 10-bit H.264 4:2:2 software decode | **72.9 fps** |
+
+*Real-world playback performance varies with source bitrate and encoding complexity.*
+
+## Recommended settings (HDMI 2.0 / 18 Gbps)
+
+For accurate 10-bit color, HDR, lossless audio passthrough, and 24p playback on a 4K TV:
+
+- **SHIELD TV Display Settings** ([SHIELD TV Pro User Guide](https://www.nvidia.com/en-us/shield/support/shield-tv-pro/))
+  - Display mode: **`4K 59.940 Hz YUV 422 12-bit Rec.2020 (Dolby Vision & HDR10 Ready)`**
+  - **Match content color space**: `ON`
+  - **AI Upscaling** *(2019 Pro)*: `Basic` (avoids double processing when using `Native` mode or non-4K output)
+- **Kodi Settings**
+  - **Adjust display refresh rate**: `On start/stop`
+  - **Whitelist**: Enable **4K modes only** (`23.976`, `24`, `29.97`, `59.94`, `60 Hz`) so Kodi matches the source frame rate while keeping 4K output for the upscaler
+  - **Advanced upscaler**: `ON` (`Auto` preset and `Auto` content mode recommended)
+
+Kodi Tegra keeps 4K desktop resolution intact when waking from standby and briefly mutes system audio during HDMI refresh-rate switches to suppress AVR/TV pop noise.
+
+## Getting started
+
+Kodi Tegra uses its own Android package ID (`com.github.bb_qq.kodi_tegra`), so it can be installed alongside the official Kodi app.
+
+### Install the APK
+
+Download the **Android ARM64 (`arm64-v8a`) APK** from your chosen Kodi Tegra release. See the [installation guide](docs/KODI-TEGRA-INSTALL.md) for SMB, USB file transfer, and ADB over the network or USB.
+
+### Build from source
+
+Follow the [Android build guide](docs/README.Android.md) for `arm64-v8a` with Android API 26 or newer. Pass `-DKODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT=ON` and `-DAPP_PACKAGE=com.github.bb_qq.kodi_tegra` to CMake.
+
+### SHIELD TV (2019, tube model)
+
+The 2019 tube model is currently unsupported. It requires a 32-bit Android app (`armeabi-v7a`), whereas Kodi Tegra is built for `arm64-v8a`.
+
+## Upstream and license
+
+Kodi Tegra is based on [Kodi](https://github.com/xbmc/xbmc). See [LICENSE.md](LICENSE.md) for licensing details.
