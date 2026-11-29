@@ -22,6 +22,7 @@ public:
   static void Register();
   EINTERLACEMETHOD GetFallbackDeintMethod() override;
   bool WantsRawPassthrough() override;
+  std::vector<AVPixelFormat> GetRenderFormats() override;
 };
 
 } // namespace VIDEOPLAYER

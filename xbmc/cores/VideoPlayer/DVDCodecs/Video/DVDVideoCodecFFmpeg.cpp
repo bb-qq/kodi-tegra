@@ -18,6 +18,24 @@
 #include "cores/FFmpeg.h"
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
 #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
+#if defined(TARGET_ANDROID) && defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+#include "cores/VideoPlayer/VideoRenderers/HwDecRender/MediaCodecVulkanVideoBuffer.h"
+#include <chrono>
+#include <cstdio>
+#include <thread>
+#endif
+
+struct CDVDVideoCodecFFmpeg::SwVulkanState
+{
+#if defined(TARGET_ANDROID) && defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+  std::shared_ptr<CMediaCodecVulkanVideoBufferPool> pool;
+  int width = 0;
+  int height = 0;
+  bool nativePassthrough = false;
+  bool failed = false;
+  uint32_t frameCount = 0;
+#endif
+};
 #include "cores/VideoSettings.h"
 #include "settings/AdvancedSettings.h"
 #include "settings/Settings.h"
@@ -515,6 +533,7 @@ void CDVDVideoCodecFFmpeg::Dispose()
   }
 
   FilterClose();
+  m_swVulkan.reset();
 }
 
 void CDVDVideoCodecFFmpeg::SetFilters()
@@ -986,6 +1005,209 @@ bool CDVDVideoCodecFFmpeg::SetPictureParams(VideoPicture* pVideoPicture)
         false);
     m_postProc->Process(pVideoPicture);
   }
+#if defined(TARGET_ANDROID) && defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+  else if (!m_pHardware && !m_interlaced && m_pFrame->data[0] &&
+           (m_pFrame->format == AV_PIX_FMT_YUV420P ||
+            m_pFrame->format == AV_PIX_FMT_YUV420P10LE ||
+            m_pFrame->format == AV_PIX_FMT_YUV422P ||
+            m_pFrame->format == AV_PIX_FMT_YUV422P10LE) &&
+           pVideoPicture->hdrType != StreamHdrType::HDR_TYPE_DOLBYVISION &&
+           m_pFrame->width >= 16 && m_pFrame->height >= 16 &&
+           (m_pFrame->width & 1) == 0 && (m_pFrame->height & 1) == 0 &&
+           m_pFrame->width <= 4096 && m_pFrame->height <= 2160)
+  {
+    const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+    const bool advancedUpscalerOn =
+        settings && settings->GetBool(CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALER);
+    if (!advancedUpscalerOn)
+    {
+      m_swVulkan.reset();
+    }
+    else
+    {
+      if (!m_swVulkan)
+        m_swVulkan = std::make_unique<SwVulkanState>();
+
+      const auto rawPreset = static_cast<EADVANCEDUPSCALERPRESET>(
+          settings->GetInt(CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALERPRESET));
+      const bool is4kInput = (m_pFrame->width > 1920 || m_pFrame->height > 1080);
+      const bool is422Input = (m_pFrame->format == AV_PIX_FMT_YUV422P ||
+                               m_pFrame->format == AV_PIX_FMT_YUV422P10LE);
+      const bool is10BitInput = (m_pFrame->format == AV_PIX_FMT_YUV420P10LE ||
+                                 m_pFrame->format == AV_PIX_FMT_YUV422P10LE);
+      const bool wantNative = is422Input || (rawPreset == VS_ADVANCEDUPSCALER_NATIVE) ||
+                              (rawPreset == VS_ADVANCEDUPSCALER_AUTO && is4kInput);
+
+      float fps = 0.0f;
+      if (m_hints.fpsrate > 0 && m_hints.fpsscale > 0)
+        fps = static_cast<float>(m_hints.fpsrate) / static_cast<float>(m_hints.fpsscale);
+      else
+        fps = m_processInfo.GetVideoFps();
+      const EADVANCEDUPSCALERPRESET effectivePreset =
+          ResolveAdvancedUpscalerPreset(rawPreset, fps);
+      int qualityTier = 0;
+      const char* effectiveName = "Normal";
+      if (!wantNative && !is4kInput)
+      {
+        if (effectivePreset == VS_ADVANCEDUPSCALER_EXTRA_HIGH)
+        {
+          qualityTier = 2;
+          effectiveName = "Extra High";
+        }
+        else if (effectivePreset == VS_ADVANCEDUPSCALER_HIGH)
+        {
+          qualityTier = 1;
+          effectiveName = "High";
+        }
+      }
+
+      if (!m_swVulkan->failed &&
+          (!m_swVulkan->pool || m_swVulkan->width != m_pFrame->width ||
+           m_swVulkan->height != m_pFrame->height ||
+           m_swVulkan->nativePassthrough != wantNative))
+      {
+        m_swVulkan->pool.reset();
+        m_swVulkan->width = m_pFrame->width;
+        m_swVulkan->height = m_pFrame->height;
+        m_swVulkan->nativePassthrough = wantNative;
+        m_swVulkan->frameCount = 0;
+        auto pool = std::make_shared<CMediaCodecVulkanVideoBufferPool>(
+            static_cast<uint32_t>(m_pFrame->width), static_cast<uint32_t>(m_pFrame->height), 5,
+            nullptr);
+        std::string initErr;
+        if (pool->Initialize(initErr, wantNative))
+        {
+          pool->SetQualityTier(qualityTier);
+          m_swVulkan->pool = std::move(pool);
+          CLog::Log(LOGINFO,
+                    "CDVDVideoCodecFFmpeg: Vulkan SW output path initialized ({}x{}, {} {}, {})",
+                    m_pFrame->width, m_pFrame->height, is422Input ? "4:2:2" : "4:2:0",
+                    is10BitInput ? "10-bit" : "8-bit",
+                    wantNative ? "Native" : (is4kInput ? "4K Clean" : effectiveName));
+        }
+        else
+        {
+          CLog::Log(LOGWARNING, "CDVDVideoCodecFFmpeg: Vulkan SW output init failed ({}), using GLES",
+                    initErr);
+          m_swVulkan->failed = true;
+        }
+      }
+
+      if (m_swVulkan->pool)
+      {
+        const auto rawMode = static_cast<EADVANCEDUPSCALERMODE>(
+            settings->GetInt(CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALERMODE));
+        int contentMode = 0;
+        if (rawMode == VS_ADVANCEDUPSCALERMODE_ANIME)
+          contentMode = 1;
+        else if (rawMode == VS_ADVANCEDUPSCALERMODE_MOVIE)
+          contentMode = 2;
+        m_swVulkan->pool->SetQualityTier(qualityTier);
+        m_swVulkan->pool->SetContentMode(contentMode);
+
+        CMediaCodecVulkanProcessor::ColorParams cp{};
+        cp.bt601 = (m_pFrame->colorspace == AVCOL_SPC_BT470BG ||
+                    m_pFrame->colorspace == AVCOL_SPC_SMPTE170M ||
+                    m_pFrame->colorspace == AVCOL_SPC_SMPTE240M);
+        cp.bt2020 = (m_pFrame->colorspace == AVCOL_SPC_BT2020_NCL ||
+                     m_pFrame->colorspace == AVCOL_SPC_BT2020_CL ||
+                     m_pFrame->color_primaries == AVCOL_PRI_BT2020);
+        cp.fullRange = (m_pFrame->color_range == AVCOL_RANGE_JPEG);
+        cp.isHdr = (pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_HDR10 ||
+                    pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_HLG);
+        m_swVulkan->pool->SetColorParams(cp);
+
+        CMediaCodecVulkanVideoBuffer* vkBuf = nullptr;
+        for (int attempt = 0; attempt < 20; ++attempt)
+        {
+          vkBuf = dynamic_cast<CMediaCodecVulkanVideoBuffer*>(m_swVulkan->pool->Get());
+          if (vkBuf)
+            break;
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        if (vkBuf)
+        {
+          CMediaCodecVulkanProcessor::SwYuv420Frame sw{};
+          sw.y = m_pFrame->data[0];
+          sw.yStride = m_pFrame->linesize[0];
+          sw.u = m_pFrame->data[1];
+          sw.uStride = m_pFrame->linesize[1];
+          sw.v = m_pFrame->data[2];
+          sw.vStride = m_pFrame->linesize[2];
+          sw.is10Bit = is10BitInput;
+          sw.is422 = is422Input;
+
+          std::string procErr;
+          const auto res = m_swVulkan->pool->ProcessSwYuv420(*vkBuf, sw, procErr);
+          if (res == CMediaCodecVulkanProcessor::ProcessResult::Complete ||
+              res == CMediaCodecVulkanProcessor::ProcessResult::CompleteAsync)
+          {
+            buffer->Release();
+            pVideoPicture->videoBuffer = vkBuf;
+
+            if ((m_swVulkan->frameCount++ % 30u) == 0u)
+            {
+              const float gpuMs = m_swVulkan->pool->GetLastGpuTimeMs();
+              const bool safe1P = m_swVulkan->pool->IsAutoSafe1PassActive();
+              std::string gpuTag;
+              if (gpuMs > 0.05f)
+              {
+                char buf[32];
+                std::snprintf(buf, sizeof(buf), " [%.1f ms]", static_cast<double>(gpuMs));
+                gpuTag = buf;
+              }
+              if (m_swVulkan->nativePassthrough)
+              {
+                const char* hdrLabel =
+                    pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_HDR10
+                        ? "HDR10"
+                        : (pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_HLG ? "HLG" : "SDR");
+                m_processInfo.SetVideoPixelFormat(std::string("Vulkan SW Native (") +
+                                                  (is422Input ? "4:2:2 " : "") + hdrLabel +
+                                                  " 10-bit)" + gpuTag);
+              }
+              else if (is4kInput)
+              {
+                const char* hdrLabel =
+                    pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_HDR10
+                        ? "HDR10"
+                        : (pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_HLG ? "HLG" : "SDR");
+                m_processInfo.SetVideoPixelFormat(std::string("Vulkan SW 4K Clean (") + hdrLabel +
+                                                  " 10-bit)" + gpuTag);
+              }
+              else
+              {
+                const int effMode = m_swVulkan->pool->GetEffectiveContentMode();
+                const char* modeLabel = (contentMode == 0)
+                                            ? (effMode == 2 ? "Auto (Live-Action)" : "Auto (Anime)")
+                                            : (contentMode == 2 ? "Live-Action" : "Anime");
+                std::string pixFormat = "Vulkan SW: ";
+                if (rawPreset == VS_ADVANCEDUPSCALER_AUTO)
+                  pixFormat += std::string("Auto (") + effectiveName + ")";
+                else
+                  pixFormat += effectiveName;
+                if (safe1P)
+                  pixFormat += " (Safe 1P)";
+                pixFormat += std::string(" / ") + modeLabel + " 10-bit" + gpuTag;
+                m_processInfo.SetVideoPixelFormat(pixFormat);
+              }
+            }
+          }
+          else
+          {
+            vkBuf->Release();
+            CLog::Log(
+                LOGWARNING,
+                "CDVDVideoCodecFFmpeg: Vulkan SW frame process failed ({}), falling back to GLES",
+                procErr);
+            m_swVulkan->pool.reset();
+            m_swVulkan->failed = true;
+          }
+        }
+      }
+    }
+  }
+#endif
 
   return true;
 }
@@ -1010,6 +1232,10 @@ void CDVDVideoCodecFFmpeg::Reset()
 
   m_filters = "";
   FilterClose();
+#if defined(TARGET_ANDROID) && defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+  if (m_swVulkan && m_swVulkan->pool)
+    m_swVulkan->pool->AdvanceGeneration();
+#endif
   m_dropCtrl.Reset(false);
 }
 

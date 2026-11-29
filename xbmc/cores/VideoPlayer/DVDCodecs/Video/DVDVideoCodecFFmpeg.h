@@ -67,6 +67,8 @@ protected:
   AVFrame* m_pDecodedFrame = nullptr;;
   AVCodecContext* m_pCodecContext = nullptr;;
   std::shared_ptr<CVideoBufferPoolFFmpeg> m_videoBufferPool;
+  struct SwVulkanState;
+  std::unique_ptr<SwVulkanState> m_swVulkan;
 
   std::string m_filters;
   std::string m_filters_next;
