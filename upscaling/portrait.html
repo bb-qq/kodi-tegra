@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Frame comparison</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+      background: #101d29;
+      color: #f3f7fa;
+      --muted: #a9bdca;
+      --line: #3b5264;
+      --accent: #ffd28a;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { width: min(calc(100% - 48px), 1440px); margin: 38px auto; }
+    header { display: flex; gap: 1rem; justify-content: space-between; align-items: baseline; margin-bottom: 16px; }
+    h1 { margin: 0; font-size: clamp(1.5rem, 3.4vw, 2.5rem); font-weight: 650; line-height: 1.15; }
+    #time { margin: 0; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+    figure { margin: 0; background: #1a2e3e; border: 1px solid var(--line); }
+    .viewport {
+      --split: 50%;
+      position: relative;
+      overflow: hidden;
+      background: #081019;
+      cursor: ew-resize;
+      touch-action: pan-y;
+      user-select: none;
+    }
+    canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; image-rendering: pixelated; }
+    .viewport.panning { cursor: grabbing; }
+    .divider { position: absolute; top: 0; bottom: 0; left: var(--split); width: 0; pointer-events: none; }
+    .divider::before {
+      content: "";
+      position: absolute;
+      inset: 0 -1px;
+      background: var(--accent);
+      box-shadow: 0 0 0 1px #08101980;
+    }
+    .grip {
+      position: absolute; top: 50%; left: 0; transform: translate(-50%, -50%);
+      display: grid; place-items: center;
+      width: 44px; height: 44px; border-radius: 50%;
+      color: #152533; background: var(--accent); border: 2px solid #152533;
+      font-size: 1.25rem; font-weight: 750; white-space: pre;
+    }
+    #grip-limit { position: absolute; inset: 0; pointer-events: none; }
+    #grip-anchor { position: absolute; top: 50%; left: var(--split); }
+    #split {
+      position: absolute; inset: 0; margin: 0; width: 100%; height: 100%;
+      opacity: 0; pointer-events: none;
+    }
+    .viewport:has(#split:focus-visible) { outline: 3px solid var(--accent); outline-offset: -3px; }
+    figcaption {
+      display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+      gap: 20px; padding: 18px 22px; align-items: end;
+    }
+    .side { display: grid; gap: 7px; min-width: 0; }
+    .side.right { text-align: right; }
+    label { color: var(--muted); font-size: .875rem; }
+    .picker { position: relative; }
+    .picker::after {
+      content: ""; position: absolute; right: 16px; top: 17px;
+      width: 7px; height: 7px; border: solid var(--accent); border-width: 0 2px 2px 0;
+      transform: rotate(45deg); pointer-events: none;
+    }
+    select, button {
+      border: 1px solid var(--line); border-radius: 5px;
+      color: inherit; background: #223c50; font: inherit; min-height: 44px;
+    }
+    select { appearance: none; width: 100%; padding: 8px 35px 8px 11px; }
+    .right select { text-align: right; }
+    button { padding: 8px 13px; cursor: pointer; }
+    button:hover, select:hover { border-color: var(--accent); }
+    button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
+    #zoom-level { color: var(--muted); font-variant-numeric: tabular-nums; min-width: 4.5rem; align-self: center; text-align: center; }
+    footer { margin-top: 13px; color: var(--muted); min-height: 1.5em; }
+    #status { margin: 0; }
+    @media (max-width: 650px) {
+      main { width: calc(100% - 24px); margin: 22px auto; }
+      header { gap: .5rem; flex-wrap: wrap; }
+      figcaption { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; padding: 12px; }
+      .actions { grid-row: 2; grid-column: 1 / -1; }
+    }
+    @media (forced-colors: active) {
+      .divider::before { background: CanvasText; forced-color-adjust: none; }
+      .grip { border-color: CanvasText; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <nav aria-label="Comparison scenes"><a href="../">Home</a> · <a href="rooftops.html">Rooftops</a> · <span aria-current="page">Portrait</span> · <a href="firelight.html">Firelight</a> · <a href="glass-half.html">Glass Half (Anime)</a></nav>
+      <h1 id="title">Frame comparison</h1>
+      <p id="time" hidden></p>
+      <p>Look at the hair strands and the lit edge of the face. <cite>Sintel</cite> · Live Action · 02:22</p>
+    </header>
+    <figure aria-labelledby="title">
+      <div class="viewport" id="viewer">
+        <canvas id="frame" aria-hidden="true"></canvas>
+        <div class="divider" aria-hidden="true"></div>
+        <div id="grip-limit" aria-hidden="true"><div id="grip-anchor"><span class="grip">‹ ›</span></div></div>
+        <input id="split" type="range" min="0" max="1000" value="500" aria-label="Comparison divider">
+      </div>
+      <figcaption>
+        <div class="side">
+          <label for="left">Left image</label>
+          <div class="picker"><select id="left"></select></div>
+        </div>
+        <div class="actions">
+          <button id="swap" type="button">Swap sides</button>
+          <button id="center" type="button">Center divider</button>
+          <button id="fit" type="button">Fit</button>
+          <button id="native" type="button" aria-label="One image pixel per display pixel">1:1</button>
+          <output id="zoom-level" aria-label="Image zoom"></output>
+        </div>
+        <div class="side right">
+          <label for="right">Right image</label>
+          <div class="picker"><select id="right"></select></div>
+        </div>
+      </figcaption>
+    </figure>
+    <footer>
+      <p id="status" role="status">Loading frames…</p>
+      <p>Both 4K outputs were rendered on Windows from the same software-decoded HD frame. Standard scaling uses the D3D11 Video Processor (DXVA) to scale that frame to 4K. Live Action Extra High uses the Windows implementation of the Kodi Tegra shader preset. Blackwell NVDEC is a hardware decoder. This comparison starts with the decoded frame and isolates the scaling stage.</p>
+      <p>The official 4K frame was fitted to the same canvas.</p>
+      <p><cite>Sintel</cite> © copyright Blender Foundation. <a href="https://durian.blender.org/download/">Source</a> · <a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a></p>
+    </footer>
+    <noscript>Enable JavaScript to move the divider or select comparison images.</noscript>
+  </main>
+  <script>
+    const page = {"title":"Portrait","time":null,"width":3840,"height":2160,"variants":[{"label":"1080p · Standard scaling","src":"frames/portrait-standard.webp"},{"label":"1080p → 4K · Live Action Extra High","src":"frames/portrait-extra-high.webp"},{"label":"Official 4K Reference","src":"frames/portrait-reference.webp"}]};
+    const byId = id => document.getElementById(id);
+    const viewer = byId("viewer"), slider = byId("split"), grip = byId("grip-anchor");
+    const left = byId("left"), right = byId("right"), status = byId("status");
+    const surface = byId("frame"), context = surface.getContext("2d", {alpha: false});
+    const hint = "Drag or use the arrow keys to compare. Scroll to zoom. Shift-drag or middle-drag to pan.";
+    let revision = 0, gesture = null;
+    let selectedImages = null, scheduled = false, zoomFactor = null;
+    let view = {x: 0, y: 0, width: 0, height: 0};
+
+    document.title = byId("title").textContent = page.title;
+    viewer.style.aspectRatio = page.width + " / " + page.height;
+    if (page.time !== null) {
+      byId("time").hidden = false;
+      byId("time").textContent = page.time + " s";
+    }
+    for (const control of [left, right]) {
+      page.variants.forEach((variant, index) => control.add(new Option(variant.label, index)));
+      control.addEventListener("change", render);
+    }
+    right.selectedIndex = 1;
+    byId("swap").addEventListener("click", () => {
+      [left.value, right.value] = [right.value, left.value];
+      render();
+    });
+    byId("center").addEventListener("click", () => setSplit(500));
+    byId("fit").addEventListener("click", () => setZoom(null));
+    byId("native").addEventListener("click", () => setZoom(1));
+
+    async function render() {
+      const request = ++revision;
+      viewer.setAttribute("aria-busy", "true");
+      const selected = [page.variants[left.value], page.variants[right.value]];
+      try {
+        const images = await Promise.all(selected.map(async variant => {
+          const image = new Image();
+          image.alt = "";
+          image.draggable = false;
+          image.src = variant.src;
+          await image.decode();
+          return image;
+        }));
+        if (revision !== request) return;
+        selectedImages = images;
+        requestPaint();
+        status.textContent = hint;
+      } catch {
+        if (revision !== request) return;
+        selectedImages = null;
+        requestPaint();
+        status.textContent = "A comparison image could not be opened. Try another image or regenerate this page.";
+      } finally {
+        if (revision === request) viewer.removeAttribute("aria-busy");
+      }
+    }
+
+    function setSplit(value) {
+      slider.value = Math.min(1000, Math.max(0, Math.round(value)));
+      const percent = Number(slider.value) / 10;
+      viewer.style.setProperty("--split", percent + "%");
+      viewer.style.setProperty("--grip-x", "clamp(22px, " + percent + "%, calc(100% - 22px))");
+      grip.style.left = "var(--grip-x)";
+      slider.setAttribute("aria-valuetext", percent + "% left image");
+      requestPaint();
+    }
+    function requestPaint() {
+      if (scheduled) return;
+      scheduled = true;
+      requestAnimationFrame(paint);
+    }
+    function paint() {
+      scheduled = false;
+      const bounds = viewer.getBoundingClientRect();
+      if (!bounds.width || !bounds.height) return;
+      const width = Math.round(bounds.width * devicePixelRatio), height = Math.round(bounds.height * devicePixelRatio);
+      if (surface.width !== width) surface.width = width;
+      if (surface.height !== height) surface.height = height;
+      context.imageSmoothingEnabled = false;
+      context.fillStyle = "#081019";
+      context.fillRect(0, 0, width, height);
+      if (!selectedImages) return;
+      const scaleX = width / bounds.width, scaleY = height / bounds.height;
+      const split = Math.round(width * Number(slider.value) / 1000);
+      context.drawImage(selectedImages[0], view.x * scaleX, view.y * scaleY, view.width * scaleX, view.height * scaleY);
+      context.save();
+      context.beginPath();
+      context.rect(split, 0, width - split, height);
+      context.clip();
+      context.drawImage(selectedImages[1], view.x * scaleX, view.y * scaleY, view.width * scaleX, view.height * scaleY);
+      context.restore();
+    }
+    function applyView(x, y, width, height) {
+      const bounds = viewer.getBoundingClientRect();
+      const clamp = (offset, image, viewport) => image <= viewport ? (viewport - image) / 2
+        : Math.max(viewport - image, Math.min(0, offset));
+      view = {x: clamp(x, width, bounds.width), y: clamp(y, height, bounds.height), width, height};
+      if (zoomFactor !== null) {
+        const snap = (value, origin) => Math.round((value + origin) * devicePixelRatio) / devicePixelRatio - origin;
+        view.x = snap(view.x, bounds.left);
+        view.y = snap(view.y, bounds.top);
+      }
+      requestPaint();
+    }
+    function fitFactor(bounds) {
+      return Math.min(bounds.width * devicePixelRatio / page.width, bounds.height * devicePixelRatio / page.height);
+    }
+    function setZoom(factor, point) {
+      const bounds = viewer.getBoundingClientRect();
+      const focus = point ?? {x: bounds.width / 2, y: bounds.height / 2};
+      const u = view.width ? (focus.x - view.x) / view.width : .5;
+      const v = view.height ? (focus.y - view.y) / view.height : .5;
+      zoomFactor = factor;
+      const actual = factor ?? fitFactor(bounds);
+      const width = page.width * actual / devicePixelRatio;
+      const height = page.height * actual / devicePixelRatio;
+      byId("zoom-level").value = (actual * 100).toFixed(1) + "%";
+      applyView(focus.x - u * width, focus.y - v * height, width, height);
+    }
+    function move(event) {
+      const bounds = viewer.getBoundingClientRect();
+      if (gesture.pan)
+        applyView(gesture.x + event.clientX - gesture.startX, gesture.y + event.clientY - gesture.startY, view.width, view.height);
+      else
+        setSplit((event.clientX - bounds.left) / bounds.width * 1000);
+    }
+    viewer.addEventListener("pointerdown", event => {
+      if (!event.isPrimary || (event.button !== 0 && event.button !== 1) || gesture !== null) return;
+      const pan = event.button === 1 || event.shiftKey;
+      if (event.pointerType !== "touch") event.preventDefault();
+      if (!pan) slider.focus({preventScroll: true});
+      gesture = {pointer: event.pointerId, pan, startX: event.clientX, startY: event.clientY, x: view.x, y: view.y};
+      viewer.setPointerCapture(event.pointerId);
+      viewer.classList.toggle("panning", pan);
+      if (!pan) move(event);
+    });
+    document.addEventListener("pointermove", event => {
+      if (event.pointerId !== gesture?.pointer) return;
+      if (event.buttons === 0) endGesture();
+      else move(event);
+    });
+    document.addEventListener("pointerup", event => {
+      if (event.pointerId !== gesture?.pointer) return;
+      move(event);
+      endGesture();
+    });
+    document.addEventListener("pointercancel", event => { if (event.pointerId === gesture?.pointer) endGesture(); });
+    window.addEventListener("blur", endGesture);
+    function endGesture() {
+      gesture = null;
+      viewer.classList.remove("panning");
+    }
+    viewer.addEventListener("wheel", event => {
+      if (!event.deltaY || event.ctrlKey) return;
+      event.preventDefault();
+      const bounds = viewer.getBoundingClientRect();
+      const fit = fitFactor(bounds), minimum = Math.min(1, fit);
+      const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? bounds.height : 1);
+      const next = Math.max(minimum, Math.min(Math.max(fit, 8), (zoomFactor ?? fit) * Math.exp(-delta * .002)));
+      setZoom(next, {x: event.clientX - bounds.left, y: event.clientY - bounds.top});
+    }, {passive: false});
+    new ResizeObserver(() => setZoom(zoomFactor)).observe(viewer);
+    window.addEventListener("resize", () => setZoom(zoomFactor));
+    viewer.addEventListener("dblclick", () => setSplit(500));
+    slider.addEventListener("input", () => setSplit(Number(slider.value)));
+    slider.addEventListener("keydown", event => {
+      const deltas = {ArrowLeft: -10, ArrowDown: -10, ArrowRight: 10, ArrowUp: 10};
+      if (!Object.hasOwn(deltas, event.key)) return;
+      event.preventDefault();
+      setSplit(Number(slider.value) + deltas[event.key]);
+    });
+    setSplit(500);
+    setZoom(null);
+    render();
+  </script>
+</body>
+</html>

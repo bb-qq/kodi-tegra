@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kodi Tegra | 4K upscaling comparison</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #11151a; color: #f0f3f6; }
+    body { margin: 0; }
+    main { max-width: 64rem; margin-inline: auto; padding: clamp(1rem, 4vw, 3rem); }
+    h1 { margin: 0 0 .5rem; font-size: clamp(1.9rem, 5vw, 3rem); letter-spacing: -.04em; }
+    p { max-width: 70ch; line-height: 1.55; color: #c1c9d3; }
+    a { color: #accdff; text-underline-offset: .2em; }
+    a:focus-visible { outline: 2px solid #accdff; outline-offset: 4px; }
+    img { display: block; width: 100%; height: auto; }
+    .hero { display: block; margin-block: 1.5rem; }
+    footer { margin-top: 2rem; border-top: 1px solid #343f4d; padding-top: .75rem; font-size: .9rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Kodi Tegra 4K upscaling</h1>
+    <a class="hero" href="upscaling/rooftops.html" aria-label="Open the interactive comparison">
+      <img src="upscaling/rooftops-comparison.webp" width="1540" height="504" alt="Identical crop of the rooftops with standard scaling on the left and Live Action Extra High on the right">
+    </a>
+    <p><a href="upscaling/rooftops.html">Sintel · Live Action</a> · <a href="upscaling/glass-half.html">Glass Half · Anime</a> · <a href="upscaling/kosys-linework.html">Kosys! · Anime</a></p>
+    <footer>
+      <p>The comparison uses the same decoded frame for two 4K outputs on Windows. One uses standard D3D11 video scaling (DXVA), and the other runs a Windows implementation of the Kodi Tegra shader preset.</p>
+      <p><cite>Sintel</cite> © copyright Blender Foundation. <a href="https://durian.blender.org/download/">Source</a> · <a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a></p>
+    </footer>
+  </main>
+</body>
+</html>
