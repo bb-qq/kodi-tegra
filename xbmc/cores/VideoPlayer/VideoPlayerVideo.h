@@ -20,6 +20,11 @@
 #include "utils/BitstreamStats.h"
 
 #include <atomic>
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+#include <chrono>
+#include <cstdint>
+#include <vector>
+#endif
 
 #define DROP_DROPPED 1
 #define DROP_VERYLATE 2
@@ -150,4 +155,31 @@ protected:
   VideoPicture m_picture;
 
   EOutputState m_outputSate{OUTPUT_NORMAL};
+
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+  struct VulkanUpscalerTelemetry
+  {
+    std::chrono::steady_clock::time_point windowStart{};
+    uint64_t frames{0};
+    int lastDropped{0};
+    int lastSkipped{0};
+    bool lastSafe1Pass{false};
+    std::vector<float> gpuMs;
+    std::vector<float> wallMs;
+    std::vector<float> headroomMs;
+
+    void Reset(int dropped, int skipped)
+    {
+      frames = 0;
+      lastDropped = dropped;
+      lastSkipped = skipped;
+      gpuMs.clear();
+      wallMs.clear();
+      headroomMs.clear();
+    }
+  };
+  void RecordVulkanUpscalerStats(const VideoPicture* pPicture, double playingClock);
+  void FlushVulkanUpscalerStats(bool force);
+  VulkanUpscalerTelemetry m_vulkanTelemetry;
+#endif
 };

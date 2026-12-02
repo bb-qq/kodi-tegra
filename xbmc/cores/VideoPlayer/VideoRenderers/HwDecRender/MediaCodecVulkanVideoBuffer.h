@@ -69,6 +69,7 @@ public:
   void SetContentMode(int mode);
   int GetEffectiveContentMode() const;
   float GetLastGpuTimeMs() const;
+  float GetLastProcessWallMs() const;
   bool IsAutoSafe1PassActive() const;
   bool HasAvailableSlot() const;
   bool DiscardPendingImages();
@@ -99,5 +100,6 @@ private:
   CMediaCodecVulkanSlotTracker m_slots;
   uint64_t m_generation{0};
   std::vector<std::unique_ptr<CMediaCodecVulkanVideoBuffer>> m_buffers;
+  std::atomic<float> m_lastProcessWallMs{0.0f};
   bool m_initialized{false};
 };

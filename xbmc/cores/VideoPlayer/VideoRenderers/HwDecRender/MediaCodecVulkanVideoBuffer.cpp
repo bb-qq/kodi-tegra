@@ -11,6 +11,7 @@
 #include <poll.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <mutex>
 
 CMediaCodecVulkanVideoBuffer::CMediaCodecVulkanVideoBuffer(
@@ -178,6 +179,11 @@ float CMediaCodecVulkanVideoBufferPool::GetLastGpuTimeMs() const
   return m_processor.GetLastGpuTimeMs();
 }
 
+float CMediaCodecVulkanVideoBufferPool::GetLastProcessWallMs() const
+{
+  return m_lastProcessWallMs.load(std::memory_order_relaxed);
+}
+
 bool CMediaCodecVulkanVideoBufferPool::IsAutoSafe1PassActive() const
 {
   return m_processor.IsAutoSafe1PassActive();
@@ -198,7 +204,11 @@ CMediaCodecVulkanProcessor::ProcessResult CMediaCodecVulkanVideoBufferPool::Proc
   }
 
   int writeFenceFd = -1;
+  const auto processStart = std::chrono::steady_clock::now();
   const auto result = m_processor.Process(image, buffer.GetToken().slot, error, &writeFenceFd);
+  const auto processMs = std::chrono::duration<float, std::milli>(
+                             std::chrono::steady_clock::now() - processStart)
+                             .count();
   const bool ok = result == CMediaCodecVulkanProcessor::ProcessResult::Complete ||
                   result == CMediaCodecVulkanProcessor::ProcessResult::CompleteAsync;
   if (!ok)
@@ -208,6 +218,7 @@ CMediaCodecVulkanProcessor::ProcessResult CMediaCodecVulkanVideoBufferPool::Proc
     m_slots.CompleteWrite(buffer.GetToken(), CMediaCodecVulkanSlotTracker::FenceStatus::Failed);
     return result;
   }
+  m_lastProcessWallMs.store(processMs, std::memory_order_relaxed);
 
   if (!m_slots.CompleteWrite(buffer.GetToken(), CMediaCodecVulkanSlotTracker::FenceStatus::Signaled) ||
       !m_slots.MarkCheckedOut(buffer.GetToken()))
@@ -240,8 +251,12 @@ CMediaCodecVulkanProcessor::ProcessResult CMediaCodecVulkanVideoBufferPool::Proc
   }
 
   int writeFenceFd = -1;
+  const auto processStart = std::chrono::steady_clock::now();
   const auto result =
       m_processor.ProcessSwYuv420(input, buffer.GetToken().slot, error, &writeFenceFd);
+  const auto processMs = std::chrono::duration<float, std::milli>(
+                             std::chrono::steady_clock::now() - processStart)
+                             .count();
   const bool ok = result == CMediaCodecVulkanProcessor::ProcessResult::Complete ||
                   result == CMediaCodecVulkanProcessor::ProcessResult::CompleteAsync;
   if (!ok)
@@ -251,6 +266,7 @@ CMediaCodecVulkanProcessor::ProcessResult CMediaCodecVulkanVideoBufferPool::Proc
     m_slots.CompleteWrite(buffer.GetToken(), CMediaCodecVulkanSlotTracker::FenceStatus::Failed);
     return result;
   }
+  m_lastProcessWallMs.store(processMs, std::memory_order_relaxed);
 
   if (!m_slots.CompleteWrite(buffer.GetToken(), CMediaCodecVulkanSlotTracker::FenceStatus::Signaled) ||
       !m_slots.MarkCheckedOut(buffer.GetToken()))

@@ -15,6 +15,9 @@
 #include "ServiceBroker.h"
 #include "cores/VideoPlayer/Interface/DemuxPacket.h"
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+#include "cores/VideoPlayer/VideoRenderers/HwDecRender/MediaCodecVulkanVideoBuffer.h"
+#endif
 #include "settings/AdvancedSettings.h"
 #include "settings/Settings.h"
 #include "settings/SettingsComponent.h"
@@ -24,6 +27,7 @@
 #include "windowing/WinSystem.h"
 
 #include <algorithm>
+#include <cmath>
 #include <iomanip>
 #include <iterator>
 #include <memory>
@@ -335,6 +339,10 @@ void CVideoPlayerVideo::Process()
   m_videoStats.Start();
   m_droppingStats.Reset();
   m_iDroppedFrames = 0;
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+  m_vulkanTelemetry.Reset(0, m_renderManager.GetSkippedFrames());
+  m_vulkanTelemetry.windowStart = {};
+#endif
   m_rewindStalled = false;
   m_outputSate = OUTPUT_NORMAL;
 
@@ -847,6 +855,9 @@ bool CVideoPlayerVideo::ProcessDecoderOutput(double &frametime, double &pts)
 
 void CVideoPlayerVideo::OnExit()
 {
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+  FlushVulkanUpscalerStats(true);
+#endif
   CLog::Log(LOGINFO, "thread end: video_thread");
 }
 
@@ -985,6 +996,10 @@ CVideoPlayerVideo::EOutputState CVideoPlayerVideo::OutputPicture(const VideoPict
     CLog::Log(LOGDEBUG, "{} - dropped in output", __FUNCTION__);
     return OUTPUT_DROPPED;
   }
+
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+  RecordVulkanUpscalerStats(pPicture, iPlayingClock);
+#endif
 
   auto timeToDisplay = std::chrono::milliseconds(DVD_TIME_TO_MSEC(pPicture->pts - iPlayingClock));
 
@@ -1255,3 +1270,129 @@ void CDroppingStats::AddOutputDropGain(double pts, int frames)
   m_gain.push_back(gain);
   m_totalGain += frames;
 }
+
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+namespace
+{
+constexpr size_t kMaxVulkanTelemetrySamples = 4096;
+
+float SortedPercentile(const std::vector<float>& sorted, double percentile)
+{
+  if (sorted.empty())
+    return 0.0f;
+  const size_t rank =
+      std::max<size_t>(1, static_cast<size_t>(std::ceil(percentile * sorted.size())));
+  return sorted[std::min(sorted.size() - 1, rank - 1)];
+}
+} // namespace
+
+void CVideoPlayerVideo::RecordVulkanUpscalerStats(const VideoPicture* pPicture, double playingClock)
+{
+  if (!pPicture || !pPicture->videoBuffer)
+    return;
+
+  auto* vkBuf = dynamic_cast<CMediaCodecVulkanVideoBuffer*>(pPicture->videoBuffer);
+  if (!vkBuf)
+    return;
+
+  auto pool = vkBuf->GetOwner();
+  if (!pool)
+    return;
+
+  const auto now = std::chrono::steady_clock::now();
+  if (m_vulkanTelemetry.windowStart == std::chrono::steady_clock::time_point{})
+  {
+    m_vulkanTelemetry.Reset(m_iDroppedFrames, m_renderManager.GetSkippedFrames());
+    m_vulkanTelemetry.windowStart = now;
+  }
+
+  ++m_vulkanTelemetry.frames;
+  m_vulkanTelemetry.lastSafe1Pass = pool->IsAutoSafe1PassActive();
+
+  const float gpuMs = pool->GetLastGpuTimeMs();
+  if (gpuMs > 0.0f && m_vulkanTelemetry.gpuMs.size() < kMaxVulkanTelemetrySamples)
+    m_vulkanTelemetry.gpuMs.push_back(gpuMs);
+
+  const float wallMs = pool->GetLastProcessWallMs();
+  if (wallMs > 0.0f && m_vulkanTelemetry.wallMs.size() < kMaxVulkanTelemetrySamples)
+    m_vulkanTelemetry.wallMs.push_back(wallMs);
+
+  if (m_syncState == IDVDStreamPlayer::SYNC_INSYNC && m_speed == DVD_PLAYSPEED_NORMAL &&
+      !m_paused && pPicture->pts != DVD_NOPTS_VALUE)
+  {
+    const float headroomMs = static_cast<float>((pPicture->pts - playingClock) / 1000.0);
+    if (m_vulkanTelemetry.headroomMs.size() < kMaxVulkanTelemetrySamples)
+      m_vulkanTelemetry.headroomMs.push_back(headroomMs);
+  }
+
+  if (now - m_vulkanTelemetry.windowStart >= std::chrono::seconds(60))
+    FlushVulkanUpscalerStats(false);
+}
+
+void CVideoPlayerVideo::FlushVulkanUpscalerStats(bool force)
+{
+  if (m_vulkanTelemetry.frames == 0 ||
+      m_vulkanTelemetry.windowStart == std::chrono::steady_clock::time_point{})
+    return;
+
+  const auto now = std::chrono::steady_clock::now();
+  const int curDropped = m_iDroppedFrames;
+  const int curSkipped = m_renderManager.GetSkippedFrames();
+
+  if (force && m_vulkanTelemetry.frames < 60)
+  {
+    m_vulkanTelemetry.Reset(curDropped, curSkipped);
+    m_vulkanTelemetry.windowStart = {};
+    return;
+  }
+
+  const double windowSec =
+      std::chrono::duration<double>(now - m_vulkanTelemetry.windowStart).count();
+  const int dropDelta = std::max(0, curDropped - m_vulkanTelemetry.lastDropped);
+  const int skipDelta = std::max(0, curSkipped - m_vulkanTelemetry.lastSkipped);
+  const double budgetMs = m_fFrameRate > 1.0 ? 1000.0 / m_fFrameRate : 0.0;
+
+  std::sort(m_vulkanTelemetry.gpuMs.begin(), m_vulkanTelemetry.gpuMs.end());
+  std::sort(m_vulkanTelemetry.wallMs.begin(), m_vulkanTelemetry.wallMs.end());
+  std::sort(m_vulkanTelemetry.headroomMs.begin(), m_vulkanTelemetry.headroomMs.end());
+
+  std::ostringstream oss;
+  oss << std::fixed;
+  oss << "VulkanUpscalerStats: window=" << std::setprecision(1) << windowSec << "s"
+      << " frames=" << m_vulkanTelemetry.frames << " fps=" << std::setprecision(3) << m_fFrameRate
+      << " budget_ms=" << std::setprecision(1) << budgetMs << " drop=+" << dropDelta << "("
+      << curDropped << ")"
+      << " skip=+" << skipDelta << "(" << curSkipped << ")";
+
+  if (!m_vulkanTelemetry.gpuMs.empty())
+  {
+    oss << " gpu_ms[p50=" << std::setprecision(1)
+        << SortedPercentile(m_vulkanTelemetry.gpuMs, 0.50)
+        << " p95=" << SortedPercentile(m_vulkanTelemetry.gpuMs, 0.95)
+        << " p99=" << SortedPercentile(m_vulkanTelemetry.gpuMs, 0.99)
+        << " max=" << m_vulkanTelemetry.gpuMs.back() << "]";
+  }
+  if (!m_vulkanTelemetry.wallMs.empty())
+  {
+    oss << " wall_ms[p50=" << std::setprecision(1)
+        << SortedPercentile(m_vulkanTelemetry.wallMs, 0.50)
+        << " p95=" << SortedPercentile(m_vulkanTelemetry.wallMs, 0.95)
+        << " p99=" << SortedPercentile(m_vulkanTelemetry.wallMs, 0.99) << "]";
+  }
+  if (!m_vulkanTelemetry.headroomMs.empty())
+  {
+    oss << " headroom_ms[min=" << std::setprecision(1) << m_vulkanTelemetry.headroomMs.front()
+        << " p01=" << SortedPercentile(m_vulkanTelemetry.headroomMs, 0.01)
+        << " p05=" << SortedPercentile(m_vulkanTelemetry.headroomMs, 0.05)
+        << " p50=" << SortedPercentile(m_vulkanTelemetry.headroomMs, 0.50) << "]";
+  }
+
+  oss << " safe1p=" << (m_vulkanTelemetry.lastSafe1Pass ? 1 : 0) << " mode=\""
+      << m_processInfo.GetVideoPixelFormat() << "\"";
+
+  CLog::Log(LOGINFO, "{}", oss.str());
+
+  m_vulkanTelemetry.Reset(curDropped, curSkipped);
+  m_vulkanTelemetry.windowStart = force ? std::chrono::steady_clock::time_point{} : now;
+}
+#endif
