@@ -41,6 +41,7 @@
 #include <memory>
 #include <mutex>
 #include <string.h>
+#include <thread>
 
 #include "system_egl.h"
 
@@ -65,6 +66,7 @@ CWinSystemAndroid::CWinSystemAndroid()
 
 CWinSystemAndroid::~CWinSystemAndroid()
 {
+  MuteForModeChange(false);
   delete m_dispResetTimer;
 }
 
@@ -101,6 +103,8 @@ bool CWinSystemAndroid::InitWindowSystem()
 bool CWinSystemAndroid::DestroyWindowSystem()
 {
   CLog::Log(LOGINFO, "CWinSystemAndroid::{}", __FUNCTION__);
+
+  MuteForModeChange(false);
 
   delete m_android;
   m_android = nullptr;
@@ -150,6 +154,8 @@ bool CWinSystemAndroid::CreateNewWindow(const std::string& name,
   m_fRefreshRate = res.fRefreshRate;
 
   m_android->SetNativeResolution(res);
+  if (!m_dispResetTimer->IsRunning())
+    MuteForModeChange(false);
 
   m_bWindowCreated = true;
   return true;
@@ -158,6 +164,7 @@ bool CWinSystemAndroid::CreateNewWindow(const std::string& name,
 bool CWinSystemAndroid::DestroyWindow()
 {
   CLog::Log(LOGINFO, "CWinSystemAndroid::{}", __FUNCTION__);
+  MuteForModeChange(false);
   m_dispModesUpdatePending = false;
   m_nativeWindow.reset();
   m_bWindowCreated = false;
@@ -228,8 +235,28 @@ void CWinSystemAndroid::OnTimeout()
   m_HdmiModeTriggered = true;
 }
 
+void CWinSystemAndroid::MuteForModeChange(bool mute)
+{
+  std::unique_lock lock(m_resourceSection);
+  if (mute)
+  {
+    if (!m_modeChangeMuted && !CXBMCApp::IsSystemAudioMuted())
+    {
+      CXBMCApp::SetSystemAudioMute(true);
+      m_modeChangeMuted = true;
+    }
+  }
+  else if (m_modeChangeMuted)
+  {
+    m_modeChangeMuted = false;
+    CXBMCApp::SetSystemAudioMute(false);
+  }
+}
+
 void CWinSystemAndroid::InitiateModeChange()
 {
+  MuteForModeChange(true);
+
   auto delay =
       std::chrono::milliseconds(CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
                                     "videoscreen.delayrefreshchange") *
@@ -241,6 +268,9 @@ void CWinSystemAndroid::InitiateModeChange()
   m_dispResetTimer->Start(delay);
 
   SetHdmiState(false);
+
+  // Let AudioFlinger/HDMI DMA drain silence before the display mode drops TMDS.
+  std::this_thread::sleep_for(80ms);
 }
 
 void CWinSystemAndroid::SetHdmiState(bool connected)
@@ -269,6 +299,7 @@ void CWinSystemAndroid::SetHdmiState(bool connected)
       resource->OnResetDisplay();
     m_dispResetTimer->Stop();
     m_HdmiModeTriggered = false;
+    MuteForModeChange(false);
   }
   else
   {

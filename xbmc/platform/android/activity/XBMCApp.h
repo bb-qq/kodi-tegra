@@ -169,6 +169,8 @@ public:
   static int GetMaxSystemVolume();
   static float GetSystemVolume();
   static void SetSystemVolume(float percent);
+  static bool IsSystemAudioMuted();
+  static void SetSystemAudioMute(bool mute);
 
   void SetDisplayMode(int mode, float rate);
   int GetDPI() const;
