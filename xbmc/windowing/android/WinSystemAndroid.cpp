@@ -116,12 +116,6 @@ bool CWinSystemAndroid::CreateNewWindow(const std::string& name,
                                         bool fullScreen,
                                         RESOLUTION_INFO& res)
 {
-  m_nWidth = res.iWidth;
-  m_nHeight = res.iHeight;
-  m_displayWidth = res.iScreenWidth;
-  m_displayHeight = res.iScreenHeight;
-  m_fRefreshRate = res.fRefreshRate;
-
   m_dispResetTimer->Stop();
   m_HdmiModeTriggered = false;
 
@@ -138,9 +132,22 @@ bool CWinSystemAndroid::CreateNewWindow(const std::string& name,
   if (m_dispModesUpdatePending)
   {
     CLog::LogF(LOGDEBUG, "display modes update was pending, refreshing resolutions");
-    UpdateResolutions(false);
+    const bool updateDesktop =
+        CDisplaySettings::GetInstance().GetCurrentResolution() == RES_DESKTOP;
+    UpdateResolutions(updateDesktop);
     m_dispModesUpdatePending = false;
+    if (updateDesktop &&
+        CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution() == RES_DESKTOP)
+    {
+      res = CDisplaySettings::GetInstance().GetResolutionInfo(RES_DESKTOP);
+    }
   }
+
+  m_nWidth = res.iWidth;
+  m_nHeight = res.iHeight;
+  m_displayWidth = res.iScreenWidth;
+  m_displayHeight = res.iScreenHeight;
+  m_fRefreshRate = res.fRefreshRate;
 
   m_android->SetNativeResolution(res);
 
