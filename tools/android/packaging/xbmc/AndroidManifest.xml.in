@@ -50,6 +50,7 @@
         android:logo="@mipmap/banner"
         android:requestLegacyExternalStorage="true"
         android:enableOnBackInvokedCallback="false">
+        <profileable android:shell="true" />
         <activity
             android:name=".Splash"
             android:configChanges="orientation|keyboard|keyboardHidden|navigation|touchscreen|screenLayout|screenSize|colorMode"

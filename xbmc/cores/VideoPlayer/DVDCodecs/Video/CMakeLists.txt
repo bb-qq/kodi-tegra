@@ -35,6 +35,11 @@ endif()
 if(CORE_SYSTEM_NAME STREQUAL android)
   list(APPEND SOURCES DVDVideoCodecAndroidMediaCodec.cpp)
   list(APPEND HEADERS DVDVideoCodecAndroidMediaCodec.h)
+  if(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+    list(APPEND SOURCES MediaCodecImageReader.cpp MediaCodecVulkanProcessor.cpp)
+    list(APPEND HEADERS MediaCodecImageReader.h MediaCodecVulkanProcessor.h
+                        MediaCodecYuvToRgbaSpv.h MediaCodecYuvToRgba.comp)
+  endif()
 endif()
 
 if(("gbm" IN_LIST CORE_PLATFORM_NAME_LC OR "wayland" IN_LIST CORE_PLATFORM_NAME_LC) AND
@@ -44,3 +49,8 @@ if(("gbm" IN_LIST CORE_PLATFORM_NAME_LC OR "wayland" IN_LIST CORE_PLATFORM_NAME_
 endif()
 
 core_add_library(dvdvideocodecs)
+
+if(CORE_SYSTEM_NAME STREQUAL android AND KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+  target_compile_definitions(dvdvideocodecs PRIVATE KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+  target_link_libraries(dvdvideocodecs PRIVATE android log mediandk vulkan)
+endif()
