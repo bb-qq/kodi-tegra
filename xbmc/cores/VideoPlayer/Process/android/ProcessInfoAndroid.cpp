@@ -39,3 +39,15 @@ bool CProcessInfoAndroid::WantsRawPassthrough()
 
   return false;
 }
+
+std::vector<AVPixelFormat> CProcessInfoAndroid::GetRenderFormats()
+{
+  std::vector<AVPixelFormat> formats = {AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUV422P};
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  if (settings && settings->GetBool(CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALER))
+  {
+    formats.push_back(AV_PIX_FMT_YUV420P10LE);
+    formats.push_back(AV_PIX_FMT_YUV422P10LE);
+  }
+  return formats;
+}
