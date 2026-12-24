@@ -20,6 +20,11 @@
 #include "utils/BitstreamStats.h"
 
 #include <atomic>
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+#include <chrono>
+#include <cstdint>
+#include <vector>
+#endif
 
 #define DROP_DROPPED 1
 #define DROP_VERYLATE 2
@@ -150,4 +155,74 @@ protected:
   VideoPicture m_picture;
 
   EOutputState m_outputSate{OUTPUT_NORMAL};
+
+#if defined(KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+  struct VulkanUpscalerTelemetry
+  {
+    static constexpr size_t kStageCount = 6;
+    static constexpr size_t kFlightRingSize = 240;
+
+    struct FlightSample
+    {
+      uint64_t frame{0};
+      int stage{0};
+      float gpuMs{0.0f};
+      float wallMs{0.0f};
+      float headroomMs{-1000.0f};
+      bool osd{false};
+    };
+
+    std::chrono::steady_clock::time_point windowStart{};
+    std::chrono::steady_clock::time_point lastSysfsSample{};
+    std::chrono::steady_clock::time_point lastFlightDump{};
+    uint64_t sessionId{0};
+    uint64_t windowSeq{0};
+    uint64_t totalFrames{0};
+    uint64_t frames{0};
+    uint64_t osdFrames{0};
+    int lastDropped{0};
+    int lastSkipped{0};
+    int prevEventDropped{0};
+    int prevEventSkipped{0};
+    int lastFallback{-1};
+    uint64_t fbTransitions{0};
+    float maxDebtMs{0.0f};
+    double lastPtsUs{0.0};
+    float ptsBudgetMs{0.0f};
+    std::vector<float> ptsDeltaWindow;
+    uint64_t stageFrames[kStageCount]{};
+    std::vector<float> stageGpuMs[kStageCount];
+    std::vector<float> gpuMs;
+    std::vector<float> wallMs;
+    std::vector<float> headroomMs;
+    std::vector<float> gpuMhzSamples;
+    std::vector<float> tempCSamples;
+    FlightSample flightRing[kFlightRingSize]{};
+    size_t flightHead{0};
+    size_t flightCount{0};
+
+    void ResetWindow(int dropped, int skipped)
+    {
+      frames = 0;
+      osdFrames = 0;
+      lastDropped = dropped;
+      lastSkipped = skipped;
+      fbTransitions = 0;
+      maxDebtMs = 0.0f;
+      for (size_t i = 0; i < kStageCount; ++i)
+      {
+        stageFrames[i] = 0;
+        stageGpuMs[i].clear();
+      }
+      gpuMs.clear();
+      wallMs.clear();
+      headroomMs.clear();
+      gpuMhzSamples.clear();
+      tempCSamples.clear();
+    }
+  };
+  void RecordVulkanUpscalerStats(const VideoPicture* pPicture);
+  void FlushVulkanUpscalerStats(bool force);
+  VulkanUpscalerTelemetry m_vulkanTelemetry;
+#endif
 };
