@@ -40,6 +40,8 @@ public:
   std::string GetVideoDeintMethod();
   void SetVideoPixelFormat(const std::string &pixFormat);
   std::string GetVideoPixelFormat();
+  void SetVideoUpscaler(const std::string& upscaler);
+  std::string GetVideoUpscaler();
   void SetVideoStereoMode(const std::string &mode);
   std::string GetVideoStereoMode();
   void SetVideoDimensions(int width, int height);
@@ -151,6 +153,7 @@ protected:
   std::string m_videoDecoderName;
   std::string m_videoDeintMethod;
   std::string m_videoPixelFormat;
+  std::string m_videoUpscaler;
   std::string m_videoStereoMode;
   int m_videoWidth;
   int m_videoHeight;

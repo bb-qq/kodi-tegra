@@ -37,6 +37,8 @@ public:
   std::string GetVideoDeintMethod();
   void SetVideoPixelFormat(std::string pixFormat);
   std::string GetVideoPixelFormat();
+  void SetVideoUpscaler(std::string upscaler);
+  std::string GetVideoUpscaler();
   void SetVideoStereoMode(std::string mode);
   std::string GetVideoStereoMode();
   void SetVideoDimensions(int width, int height);
@@ -234,6 +236,7 @@ protected:
     bool isHwDecoder;
     std::string deintMethod;
     std::string pixFormat;
+    std::string upscaler;
     std::string stereoMode;
     int width;
     int height;

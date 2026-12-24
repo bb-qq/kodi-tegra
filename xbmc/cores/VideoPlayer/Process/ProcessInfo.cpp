@@ -69,6 +69,7 @@ void CProcessInfo::ResetVideoCodecInfo()
   m_videoDecoderName = "unknown";
   m_videoDeintMethod = "unknown";
   m_videoPixelFormat = "unknown";
+  m_videoUpscaler.clear();
   m_videoStereoMode.clear();
   m_videoWidth = 0;
   m_videoHeight = 0;
@@ -88,6 +89,7 @@ void CProcessInfo::ResetVideoCodecInfo()
     m_dataCache->SetVideoDecoderName(m_videoDecoderName, m_videoIsHWDecoder);
     m_dataCache->SetVideoDeintMethod(m_videoDeintMethod);
     m_dataCache->SetVideoPixelFormat(m_videoPixelFormat);
+    m_dataCache->SetVideoUpscaler(m_videoUpscaler);
     m_dataCache->SetVideoDimensions(m_videoWidth, m_videoHeight);
     m_dataCache->SetVideoFps(m_videoFPS);
     m_dataCache->SetVideoDAR(m_videoDAR);
@@ -156,6 +158,23 @@ std::string CProcessInfo::GetVideoPixelFormat()
   std::unique_lock lock(m_videoCodecSection);
 
   return m_videoPixelFormat;
+}
+
+void CProcessInfo::SetVideoUpscaler(const std::string& upscaler)
+{
+  std::unique_lock lock(m_videoCodecSection);
+
+  m_videoUpscaler = upscaler;
+
+  if (m_dataCache)
+    m_dataCache->SetVideoUpscaler(m_videoUpscaler);
+}
+
+std::string CProcessInfo::GetVideoUpscaler()
+{
+  std::unique_lock lock(m_videoCodecSection);
+
+  return m_videoUpscaler;
 }
 
 void CProcessInfo::SetVideoStereoMode(const std::string &mode)

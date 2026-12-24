@@ -247,7 +247,7 @@
 				<visible>String.IsEqual(Window(Home).Property(PlayerInfoDialogFocus),5553)</visible>
 				<control type="label">
 					<width>885</width>
-					<height>50</height>
+					<height>44</height>
 					<aligny>bottom</aligny>
 					<label>$INFO[Player.Process(videodecoder),[COLOR button_focus]$LOCALIZE[31139]:[/COLOR] ]$VAR[VideoHWDecoder, (,)]</label>
 					<font>font14</font>
@@ -256,7 +256,7 @@
 				</control>
 				<control type="label">
 					<width>885</width>
-					<height>50</height>
+					<height>44</height>
 					<aligny>bottom</aligny>
 					<label>$INFO[Player.Process(pixformat),[COLOR button_focus]$LOCALIZE[31140]:[/COLOR] ]</label>
 					<font>font14</font>
@@ -265,7 +265,16 @@
 				</control>
 				<control type="label">
 					<width>885</width>
-					<height>50</height>
+					<height>44</height>
+					<aligny>bottom</aligny>
+					<label>$INFO[Player.Process(videoupscaler),[COLOR button_focus]Upscaler:[/COLOR] ]</label>
+					<font>font14</font>
+					<shadowcolor>black</shadowcolor>
+					<visible>!String.IsEmpty(Player.Process(videoupscaler))</visible>
+				</control>
+				<control type="label">
+					<width>885</width>
+					<height>44</height>
 					<aligny>bottom</aligny>
 					<label>$INFO[Player.Process(deintmethod),[COLOR button_focus]$LOCALIZE[16038]:[/COLOR] ]</label>
 					<font>font14</font>
@@ -274,7 +283,7 @@
 				</control>
 				<control type="label">
 					<width>885</width>
-					<height>50</height>
+					<height>44</height>
 					<aligny>bottom</aligny>
 					<label>$INFO[Player.Process(videowidth),[COLOR button_focus]$LOCALIZE[38031]:[/COLOR] ,x]$INFO[Player.Process(videoheight)]$INFO[Player.Process(videoscantype)]$INFO[Player.Process(videodar),$COMMA , AR]$INFO[Player.Process(videofps),$COMMA , FPS]</label>
 					<font>font14</font>
@@ -283,7 +292,8 @@
 				</control>
 				<control type="label">
 					<width>885</width>
-					<height>50</height>
+					<height>44</height>
+					<aligny>bottom</aligny>
 					<label>$INFO[Player.CacheLevel,[COLOR button_focus]$LOCALIZE[31598]:[/COLOR] ,%]</label>
 					<font>font14</font>
 					<shadowcolor>black</shadowcolor>
@@ -334,6 +344,15 @@
 					<font>font14</font>
 					<shadowcolor>black</shadowcolor>
 					<visible>VideoPlayer.HasSubtitles + VideoPlayer.SubtitlesEnabled + !String.IsEmpty(Player.Process(subtitledecoder))</visible>
+				</control>
+				<control type="label">
+					<width>885</width>
+					<height>50</height>
+					<aligny>bottom</aligny>
+					<label>$INFO[Window(Home).Property(KodiTegra.VulkanTiming),[COLOR button_focus]Vulkan:[/COLOR] ]</label>
+					<font>font14</font>
+					<shadowcolor>black</shadowcolor>
+					<visible>!String.IsEmpty(Window(Home).Property(KodiTegra.VulkanTiming))</visible>
 				</control>
 			</control>
 			<control type="grouplist">

@@ -131,6 +131,20 @@ std::string CDataCacheCore::GetVideoPixelFormat()
   return m_playerVideoInfo.pixFormat;
 }
 
+void CDataCacheCore::SetVideoUpscaler(std::string upscaler)
+{
+  std::unique_lock lock(m_videoPlayerSection);
+
+  m_playerVideoInfo.upscaler = std::move(upscaler);
+}
+
+std::string CDataCacheCore::GetVideoUpscaler()
+{
+  std::unique_lock lock(m_videoPlayerSection);
+
+  return m_playerVideoInfo.upscaler;
+}
+
 void CDataCacheCore::SetVideoStereoMode(std::string mode)
 {
   std::unique_lock lock(m_videoPlayerSection);

@@ -333,6 +333,9 @@ bool CPlayerGUIInfo::GetLabel(std::string& value,
     case PLAYER_PROCESS_PIXELFORMAT:
       value = CServiceBroker::GetDataCacheCore().GetVideoPixelFormat();
       return true;
+    case PLAYER_PROCESS_VIDEOUPSCALER:
+      value = CServiceBroker::GetDataCacheCore().GetVideoUpscaler();
+      return true;
     case PLAYER_PROCESS_VIDEOFPS:
       value = StringUtils::Format("{:.3f}", CServiceBroker::GetDataCacheCore().GetVideoFps());
       return true;
