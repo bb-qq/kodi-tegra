@@ -28,6 +28,7 @@
 #include "utils/XTimeUtils.h"
 #include "utils/log.h"
 
+#include <cstring>
 #include <iterator>
 #include <memory>
 #include <mutex>
@@ -361,9 +362,16 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
   // To get hwaccels we look for decoders registered for `av1` (unless sw decoding is enforced).
   // The decoder state check is needed to successfully fallback to sw decoding if
   // necessary (on retry).
+#if !defined(TARGET_ANDROID)
   if (hints.codec == AV_CODEC_ID_AV1 && m_decoderState != STATE_HW_FAILED &&
       !(hints.codecOptions & CODEC_FORCE_SOFTWARE))
     pCodec = avcodec_find_decoder_by_name("av1");
+#else
+  // On Android, MediaCodec already ran before falling back to FFmpeg; skip the
+  // single-threaded HW-probe "av1" open and go straight to multi-threaded libdav1d.
+  if (hints.codec == AV_CODEC_ID_AV1 && m_decoderState == STATE_NONE)
+    m_decoderState = STATE_HW_FAILED;
+#endif
 
   if (!pCodec)
     pCodec = avcodec_find_decoder(hints.codec);
@@ -400,9 +408,19 @@ bool CDVDVideoCodecFFmpeg::Open(CDVDStreamInfo &hints, CDVDCodecOptions &options
     }
     else
     {
-      int num_threads = CServiceBroker::GetCPUInfo()->GetCPUCount() * 3 / 2;
+      const int cpuCount = std::max(1, CServiceBroker::GetCPUInfo()->GetCPUCount());
+      const bool isDav1d = pCodec->name && std::strcmp(pCodec->name, "libdav1d") == 0;
+      const bool isVp94k = (hints.codec == AV_CODEC_ID_VP9 && hints.width >= 2560);
+      int num_threads = (isDav1d || isVp94k) ? cpuCount : cpuCount * 3 / 2;
       num_threads = std::max(1, std::min(num_threads, 16));
       m_pCodecContext->thread_count = num_threads;
+      if (isVp94k)
+        m_pCodecContext->thread_type = FF_THREAD_SLICE;
+      if (isDav1d && m_pCodecContext->priv_data)
+      {
+        const int maxFrameDelay = std::max(4, std::min(num_threads, 8));
+        av_opt_set_int(m_pCodecContext->priv_data, "max_frame_delay", maxFrameDelay, 0);
+      }
       m_decoderState = STATE_SW_MULTI;
       CLog::Log(LOGDEBUG, "CDVDVideoCodecFFmpeg - open frame threaded with {} threads",
                 num_threads);
