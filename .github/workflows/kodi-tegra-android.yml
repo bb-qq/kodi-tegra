@@ -1,0 +1,179 @@
+name: Kodi Tegra Android
+
+on:
+  push:
+    branches: [Piers-tegra]
+    tags: ['tegra-v*']
+  pull_request:
+    branches: [Piers-tegra]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  NDK_VERSION: '28.2.13676358'
+  BUILD_TOOLS_VERSION: '37.0.0'
+  KODI_ANDROID_APP_ID: com.github.bb_qq.kodi_tegra
+
+jobs:
+  build:
+    name: Build Android arm64 APK
+    if: github.ref_type != 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - &checkout
+        name: Check out source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - &toolchain
+        name: Set up the Android toolchain
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
+
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf automake bison build-essential curl flex gawk gperf \
+            lib32stdc++6 lib32z1-dev libcurl4-openssl-dev libtool unzip zip zlib1g-dev
+
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          "$sdkmanager" --sdk_root="$ANDROID_HOME" --licenses < <(yes)
+          "$sdkmanager" --sdk_root="$ANDROID_HOME" \
+            'platform-tools' 'platforms;android-37.0' \
+            "build-tools;$BUILD_TOOLS_VERSION" "ndk;$NDK_VERSION"
+
+      - &compile
+        name: Build Kodi and its dependencies
+        run: |
+          build_dir="$RUNNER_TEMP/kodi-build"
+          depends_dir="$RUNNER_TEMP/kodi-depends"
+          mkdir -p "$depends_dir/tarballs" "$depends_dir/prefix"
+
+          (
+            cd tools/depends
+            ./bootstrap
+            ./configure --host=aarch64-linux-android --with-ndk-api=26 \
+              --with-sdk-path="$ANDROID_HOME" --with-ndk-path="$ANDROID_HOME/ndk/$NDK_VERSION" \
+              --with-tarballs="$depends_dir/tarballs" --prefix="$depends_dir/prefix" \
+              --disable-ccache --enable-debug=no
+            make -j"$(nproc)"
+          )
+
+          cmake_args="-DAPP_PACKAGE=$KODI_ANDROID_APP_ID -DKODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT=ON"
+          if [[ -n "${KODI_TEGRA_ANDROID_VERSION_CODE:-}" ]]; then
+            cmake_args+=" -DKODI_TEGRA_ANDROID_VERSION_CODE=$KODI_TEGRA_ANDROID_VERSION_CODE"
+          fi
+          make -C tools/depends/target/cmakebuildsys \
+            BUILD_DIR="$build_dir" CMAKE_EXTRA_ARGUMENTS="$cmake_args"
+          make -C "$build_dir" -j"$(nproc)"
+
+      - name: Package with a temporary debug key
+        run: |
+          signing_dir=$(mktemp -d)
+          export KODI_ANDROID_STORE_FILE="$signing_dir/debug.keystore"
+          trap 'rm -f -- "$KODI_ANDROID_STORE_FILE"; rmdir -- "$signing_dir"' EXIT
+          keytool -genkeypair -keystore "$KODI_ANDROID_STORE_FILE" \
+            -alias androiddebugkey -storepass android -keypass android \
+            -keyalg RSA -keysize 2048 -validity 30 -dname 'CN=Android Debug'
+          make -C "$RUNNER_TEMP/kodi-build" apk
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION/apksigner" verify \
+            kodiapp-arm64-v8a-release.apk
+
+  release:
+    name: Build and sign the release APK
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    environment: android-release
+    steps:
+      - name: Read the Android version from the tag
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^tegra-v(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]]; then
+            echo 'Release tags must use tegra-vMAJOR.MINOR.PATCH.' >&2
+            exit 1
+          fi
+
+          version_code=$((BASH_REMATCH[1] * 1000000 + BASH_REMATCH[2] * 1000 + BASH_REMATCH[3]))
+          if (( version_code < 1 || version_code > 2100000000 )); then
+            echo 'The Android versionCode must be between 1 and 2100000000.' >&2
+            exit 1
+          fi
+          echo "KODI_TEGRA_ANDROID_VERSION_CODE=$version_code" >> "$GITHUB_ENV"
+
+      - *checkout
+      - *toolchain
+      - *compile
+
+      - name: Package and sign the release APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KODI_ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KODI_ANDROID_KEY_ALIAS: ${{ vars.ANDROID_KEY_ALIAS }}
+        run: |
+          : "${ANDROID_KEYSTORE_BASE64:?Set ANDROID_KEYSTORE_BASE64 in android-release}"
+          : "${KODI_ANDROID_STORE_PASSWORD:?Set ANDROID_KEYSTORE_PASSWORD in android-release}"
+          : "${KODI_ANDROID_KEY_ALIAS:?Set ANDROID_KEY_ALIAS in android-release}"
+
+          umask 077
+          KODI_ANDROID_STORE_FILE=$(mktemp "$RUNNER_TEMP/kodi-tegra-signing.XXXXXX.p12")
+          trap 'rm -f -- "$KODI_ANDROID_STORE_FILE"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KODI_ANDROID_STORE_FILE"
+          unset ANDROID_KEYSTORE_BASE64
+
+          export KODI_ANDROID_STORE_FILE
+          export KODI_ANDROID_KEY_PASSWORD="$KODI_ANDROID_STORE_PASSWORD"
+          export GRADLE_OPTS="${GRADLE_OPTS:-} -Dorg.gradle.daemon=false"
+          make -C "$RUNNER_TEMP/kodi-build" apk
+
+      - name: Verify the signed APK and create its checksum
+        env:
+          EXPECTED_CERT_SHA256: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
+        run: |
+          build_tools="$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION"
+          apk=kodiapp-arm64-v8a-release.apk
+
+          expected=${EXPECTED_CERT_SHA256//:/}
+          expected=${expected,,}
+          if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+            echo 'Set ANDROID_SIGNING_CERT_SHA256 to the release certificate SHA-256.' >&2
+            exit 1
+          fi
+
+          certs=$("$build_tools/apksigner" verify --print-certs "$apk")
+          actual=$(awk '/^Signer #1 certificate SHA-256 digest: / {print $NF}' <<< "$certs")
+          if [[ "$actual" != "$expected" ]]; then
+            echo 'The APK was signed with an unexpected certificate.' >&2
+            exit 1
+          fi
+
+          badging=$("$build_tools/aapt" dump badging "$apk")
+          if ! grep -Fq "package: name='$KODI_ANDROID_APP_ID' versionCode='$KODI_TEGRA_ANDROID_VERSION_CODE'" <<< "$badging"; then
+            echo 'The APK has an unexpected app ID or versionCode.' >&2
+            exit 1
+          fi
+          if ! grep -Eq "^native-code: 'arm64-v8a'[[:space:]]*$" <<< "$badging"; then
+            echo 'The APK does not contain exactly the arm64-v8a ABI.' >&2
+            exit 1
+          fi
+
+          mkdir -p "$RUNNER_TEMP/kodi-tegra-release"
+          filename="kodi-${GITHUB_REF_NAME}-arm64-v8a.apk"
+          mv "$apk" "$RUNNER_TEMP/kodi-tegra-release/$filename"
+          cd "$RUNNER_TEMP/kodi-tegra-release"
+          sha256sum "$filename" > "$filename.sha256"
+
+      - name: Upload the signed APK and checksum
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: kodi-${{ github.ref_name }}-arm64-v8a
+          path: ${{ runner.temp }}/kodi-tegra-release/
+          if-no-files-found: error

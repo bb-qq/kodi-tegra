@@ -30,6 +30,15 @@ unset(major)
 unset(minor)
 unset(patch)
 
+set(KODI_TEGRA_ANDROID_VERSION_CODE "" CACHE STRING "Override the Kodi Tegra APK version code")
+if(NOT KODI_TEGRA_ANDROID_VERSION_CODE STREQUAL "")
+  if(NOT KODI_TEGRA_ANDROID_VERSION_CODE MATCHES "^[1-9][0-9]*$" OR
+     KODI_TEGRA_ANDROID_VERSION_CODE GREATER 2100000000)
+    message(FATAL_ERROR "KODI_TEGRA_ANDROID_VERSION_CODE must be an integer from 1 to 2100000000")
+  endif()
+  set(APP_VERSION_CODE_ANDROID "${KODI_TEGRA_ANDROID_VERSION_CODE}")
+endif()
+
 set(package_files strings.xml
                   colors.xml
                   searchable.xml
