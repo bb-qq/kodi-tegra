@@ -894,6 +894,53 @@ void ServiceCaptureTaps(CApplicationPlayer& player)
   captureService->Complete(request, result);
 }
 
+#ifndef KODI_TEGRA_DISABLE_MAINLOOP_STALL_LOG
+#define KODI_TEGRA_MAINLOOP_STALL_LOG
+#endif
+
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+struct MainLoopTiming
+{
+  int64_t procTotal{0};
+  int64_t procDisp{0};
+  int64_t procWinMsg{0};
+  int64_t procScripts{0};
+  int64_t procAppMsg{0};
+  int64_t procSlow{0};
+
+  int64_t slowPrep{0};
+  int64_t slowAndroid{0};
+  int64_t slowCurl{0};
+  int64_t slowLargeTex{0};
+  int64_t slowTex{0};
+  int64_t slowUpnp{0};
+  int64_t slowSmb{0};
+  int64_t slowNfs{0};
+  int64_t slowVfs{0};
+  int64_t slowMedia{0};
+
+  int64_t fmTotal{0};
+  int64_t fmEvents{0};
+  int64_t fmGui{0};
+  int64_t fmPlayer{0};
+  int64_t fmDrive{0};
+
+  int64_t rndTotal{0};
+  int64_t rndGui{0};
+  int64_t rndVideo{0};
+  int64_t rndEnd{0};
+  int64_t rndFlip{0};
+};
+
+MainLoopTiming g_mainLoopTiming;
+
+int64_t ElapsedMs(std::chrono::steady_clock::time_point start,
+                  std::chrono::steady_clock::time_point end)
+{
+  return std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
+}
+#endif
+
 } // namespace
 
 void CApplication::Render()
@@ -901,6 +948,10 @@ void CApplication::Render()
   // do not render if we are stopped or in background
   if (m_bStop)
     return;
+
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+  const auto rndStart = std::chrono::steady_clock::now();
+#endif
 
   const auto appPlayer = GetComponent<CApplicationPlayer>();
   const auto appPower = GetComponent<CApplicationPowerHandling>();
@@ -917,7 +968,12 @@ void CApplication::Render()
   }
 
   if (!CServiceBroker::GetRenderSystem()->BeginRender())
+  {
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+    g_mainLoopTiming.rndTotal = ElapsedMs(rndStart, std::chrono::steady_clock::now());
+#endif
     return;
+  }
 
   // render gui layer
   const bool guiWillRender = appPower->GetRenderGUI() && !m_skipGuiRender;
@@ -949,6 +1005,10 @@ void CApplication::Render()
 
   if (compositing)
     CServiceBroker::GetWinSystem()->EndGuiComposite();
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+  const auto rndAfterGui = std::chrono::steady_clock::now();
+  g_mainLoopTiming.rndGui = ElapsedMs(rndStart, rndAfterGui);
+#endif
 
   // render video layer
   CServiceBroker::GetGUI()->GetWindowManager().RenderEx();
@@ -965,6 +1025,10 @@ void CApplication::Render()
     if (const auto captureService = CServiceBroker::GetCaptureService())
       captureService->FrameComplete();
   }
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+  const auto rndAfterVideo = std::chrono::steady_clock::now();
+  g_mainLoopTiming.rndVideo = ElapsedMs(rndAfterGui, rndAfterVideo);
+#endif
 
   CServiceBroker::GetRenderSystem()->EndRender();
 
@@ -979,11 +1043,20 @@ void CApplication::Render()
   {
     infoMgr.GetInfoProviders().GetSystemInfoProvider().UpdateFPS();
   }
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+  const auto rndAfterEnd = std::chrono::steady_clock::now();
+  g_mainLoopTiming.rndEnd = ElapsedMs(rndAfterVideo, rndAfterEnd);
+#endif
 
   CServiceBroker::GetWinSystem()->GetGfxContext().Flip(hasRendered,
                                                        appPlayer->IsRenderingVideoLayer());
 
   CTimeUtils::UpdateFrameTime(hasRendered);
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+  const auto rndDone = std::chrono::steady_clock::now();
+  g_mainLoopTiming.rndFlip = ElapsedMs(rndAfterEnd, rndDone);
+  g_mainLoopTiming.rndTotal = ElapsedMs(rndStart, rndDone);
+#endif
 }
 
 bool CApplication::OnAction(const CAction &action)
@@ -1546,6 +1619,9 @@ void CApplication::UnlockFrameMoveGuard()
 
 void CApplication::FrameMove(bool processEvents, bool processGUI)
 {
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+  const auto fmStart = std::chrono::steady_clock::now();
+#endif
   const auto appPlayer = GetComponent<CApplicationPlayer>();
   bool renderGUI = GetComponent<CApplicationPowerHandling>()->GetRenderGUI();
   if (processEvents)
@@ -1599,6 +1675,10 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
     if (m_ProcessedExternalDecay && --m_ProcessedExternalDecay == 0)
       m_ProcessedExternalCalls = 0;
   }
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+  const auto fmAfterEvents = std::chrono::steady_clock::now();
+  g_mainLoopTiming.fmEvents = ElapsedMs(fmStart, fmAfterEvents);
+#endif
 
   if (processGUI && renderGUI)
   {
@@ -1642,11 +1722,24 @@ void CApplication::FrameMove(bool processEvents, bool processGUI)
       m_skipGuiRender = true;
     CServiceBroker::GetGUI()->GetWindowManager().FrameMove();
   }
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+  const auto fmAfterGui = std::chrono::steady_clock::now();
+  g_mainLoopTiming.fmGui = ElapsedMs(fmAfterEvents, fmAfterGui);
+#endif
 
   appPlayer->FrameMove();
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+  const auto fmAfterPlayer = std::chrono::steady_clock::now();
+  g_mainLoopTiming.fmPlayer = ElapsedMs(fmAfterGui, fmAfterPlayer);
+#endif
 
   // this will go away when render systems gets its own thread
   CServiceBroker::GetWinSystem()->DriveRenderLoop();
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+  const auto fmDone = std::chrono::steady_clock::now();
+  g_mainLoopTiming.fmDrive = ElapsedMs(fmAfterPlayer, fmDone);
+  g_mainLoopTiming.fmTotal = ElapsedMs(fmStart, fmDone);
+#endif
 }
 
 
@@ -1679,6 +1772,9 @@ int CApplication::Run()
     // Animate and render a frame
 
     lastFrameTime = std::chrono::steady_clock::now();
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+    g_mainLoopTiming = {};
+#endif
     Process();
 
     bool renderGUI = GetComponent<CApplicationPowerHandling>()->GetRenderGUI();
@@ -1691,7 +1787,37 @@ int CApplication::Run()
     {
       Render();
     }
-    else if (!renderGUI)
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+    const auto loopWorkEnd = std::chrono::steady_clock::now();
+    const int64_t totalMs = ElapsedMs(lastFrameTime, loopWorkEnd);
+    if (totalMs >= 100 && GetComponent<CApplicationPlayer>()->IsPlayingVideo())
+    {
+      CLog::Log(LOGWARNING,
+                "MainLoopStall: total={}ms renderGUI={} "
+                "[proc={}ms (disp={} win={} script={} msg={} slow={}) "
+                "fm={}ms (ev={} gui={} player={} drv={}) "
+                "rnd={}ms (gui={} vid={} end={} flip={})]",
+                totalMs, renderGUI ? 1 : 0, g_mainLoopTiming.procTotal, g_mainLoopTiming.procDisp,
+                g_mainLoopTiming.procWinMsg, g_mainLoopTiming.procScripts,
+                g_mainLoopTiming.procAppMsg, g_mainLoopTiming.procSlow, g_mainLoopTiming.fmTotal,
+                g_mainLoopTiming.fmEvents, g_mainLoopTiming.fmGui, g_mainLoopTiming.fmPlayer,
+                g_mainLoopTiming.fmDrive, g_mainLoopTiming.rndTotal, g_mainLoopTiming.rndGui,
+                g_mainLoopTiming.rndVideo, g_mainLoopTiming.rndEnd, g_mainLoopTiming.rndFlip);
+      if (g_mainLoopTiming.procSlow >= 50)
+      {
+        CLog::Log(LOGWARNING,
+                  "MainLoopStallSlow: total={}ms "
+                  "[prep={} droid={} curl={} ltex={} tex={} upnp={} smb={} nfs={} vfs={} media={}]",
+                  g_mainLoopTiming.procSlow, g_mainLoopTiming.slowPrep,
+                  g_mainLoopTiming.slowAndroid, g_mainLoopTiming.slowCurl,
+                  g_mainLoopTiming.slowLargeTex, g_mainLoopTiming.slowTex,
+                  g_mainLoopTiming.slowUpnp, g_mainLoopTiming.slowSmb, g_mainLoopTiming.slowNfs,
+                  g_mainLoopTiming.slowVfs, g_mainLoopTiming.slowMedia);
+      }
+    }
+#endif
+
+    if (!renderGUI)
     {
       auto now = std::chrono::steady_clock::now();
       frameTime = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastFrameTime);
@@ -2407,12 +2533,23 @@ void CApplication::ConfigureAndEnableAddons()
 
 void CApplication::Process()
 {
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+  const auto procStart = std::chrono::steady_clock::now();
+#endif
   // dispatch the messages generated by python or other threads to the current window
   CServiceBroker::GetGUI()->GetWindowManager().DispatchThreadMessages();
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+  const auto procAfterDisp = std::chrono::steady_clock::now();
+  g_mainLoopTiming.procDisp = ElapsedMs(procStart, procAfterDisp);
+#endif
 
   // process messages which have to be send to the gui
   // (this can only be done after CServiceBroker::GetGUI()->GetWindowManager().Render())
   CServiceBroker::GetAppMessenger()->ProcessWindowMessages();
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+  const auto procAfterWinMsg = std::chrono::steady_clock::now();
+  g_mainLoopTiming.procWinMsg = ElapsedMs(procAfterDisp, procAfterWinMsg);
+#endif
 
   // handle any active scripts
 
@@ -2427,14 +2564,30 @@ void CApplication::Process()
     if (releaseGuard)
       m_frameMoveGuard.lock();
   }
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+  const auto procAfterScripts = std::chrono::steady_clock::now();
+  g_mainLoopTiming.procScripts = ElapsedMs(procAfterWinMsg, procAfterScripts);
+#endif
 
   // process messages, even if a movie is playing
   CServiceBroker::GetAppMessenger()->ProcessMessages();
-  if (m_bStop) return; //we're done, everything has been unloaded
+  if (m_bStop)
+  {
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+    const auto procDone = std::chrono::steady_clock::now();
+    g_mainLoopTiming.procAppMsg = ElapsedMs(procAfterScripts, procDone);
+    g_mainLoopTiming.procTotal = ElapsedMs(procStart, procDone);
+#endif
+    return; //we're done, everything has been unloaded
+  }
 
   // the main loop reaches this with no GUI message handler suspended on the stack, which
   // is what a deferred skin reload is waiting for
   GetComponent<CApplicationSkinHandling>()->ProcessPendingSkinReload();
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+  const auto procAfterAppMsg = std::chrono::steady_clock::now();
+  g_mainLoopTiming.procAppMsg = ElapsedMs(procAfterScripts, procAfterAppMsg);
+#endif
 
   // do any processing that isn't needed on each run
   if( m_slowTimer.GetElapsedMilliseconds() > 500 )
@@ -2442,11 +2595,19 @@ void CApplication::Process()
     m_slowTimer.Reset();
     ProcessSlow();
   }
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+  const auto procDone = std::chrono::steady_clock::now();
+  g_mainLoopTiming.procSlow = ElapsedMs(procAfterAppMsg, procDone);
+  g_mainLoopTiming.procTotal = ElapsedMs(procStart, procDone);
+#endif
 }
 
 // We get called every 500ms
 void CApplication::ProcessSlow()
 {
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+  const auto slowStart = std::chrono::steady_clock::now();
+#endif
   // process skin resources (skin timers)
   GetComponent<CApplicationSkinHandling>()->ProcessSkin();
 
@@ -2495,18 +2656,38 @@ void CApplication::ProcessSlow()
   const auto appPlayer = GetComponent<CApplicationPlayer>();
   if (!appPlayer->IsPlayingVideo())
     CSectionLoader::UnloadDelayed();
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+  const auto slowAfterPrep = std::chrono::steady_clock::now();
+  g_mainLoopTiming.slowPrep = ElapsedMs(slowStart, slowAfterPrep);
+#endif
 
 #ifdef TARGET_ANDROID
   // Pass the slow loop to droid
   CXBMCApp::Get().ProcessSlow();
 #endif
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+  const auto slowAfterAndroid = std::chrono::steady_clock::now();
+  g_mainLoopTiming.slowAndroid = ElapsedMs(slowAfterPrep, slowAfterAndroid);
+#endif
 
   // check for any idle curl connections
   g_curlInterface.CheckIdle();
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+  const auto slowAfterCurl = std::chrono::steady_clock::now();
+  g_mainLoopTiming.slowCurl = ElapsedMs(slowAfterAndroid, slowAfterCurl);
+#endif
 
   CServiceBroker::GetGUI()->GetLargeTextureManager().CleanupUnusedImages();
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+  const auto slowAfterLargeTex = std::chrono::steady_clock::now();
+  g_mainLoopTiming.slowLargeTex = ElapsedMs(slowAfterCurl, slowAfterLargeTex);
+#endif
 
   CServiceBroker::GetGUI()->GetTextureManager().FreeUnusedTextures(5000);
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+  const auto slowAfterTex = std::chrono::steady_clock::now();
+  g_mainLoopTiming.slowTex = ElapsedMs(slowAfterLargeTex, slowAfterTex);
+#endif
 
 #ifdef HAS_OPTICAL_DRIVE
   // checks whats in the DVD drive and tries to autostart the content (xbox games, dvd, cdda, avi files...)
@@ -2519,19 +2700,39 @@ void CApplication::ProcessSlow()
   if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_SERVICES_UPNP) && UPNP::CUPnP::IsInstantiated())
     UPNP::CUPnP::GetInstance()->UpdateState();
 #endif
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+  const auto slowAfterUpnp = std::chrono::steady_clock::now();
+  g_mainLoopTiming.slowUpnp = ElapsedMs(slowAfterTex, slowAfterUpnp);
+#endif
 
 #if defined(TARGET_POSIX) && defined(HAS_FILESYSTEM_SMB)
   smb.CheckIfIdle();
+#endif
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+  const auto slowAfterSmb = std::chrono::steady_clock::now();
+  g_mainLoopTiming.slowSmb = ElapsedMs(slowAfterUpnp, slowAfterSmb);
 #endif
 
 #ifdef HAS_FILESYSTEM_NFS
   gNfsConnection.CheckIfIdle();
 #endif
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+  const auto slowAfterNfs = std::chrono::steady_clock::now();
+  g_mainLoopTiming.slowNfs = ElapsedMs(slowAfterSmb, slowAfterNfs);
+#endif
 
   for (const auto& vfsAddon : CServiceBroker::GetVFSAddonCache().GetAddonInstances())
     vfsAddon->ClearOutIdle();
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+  const auto slowAfterVfs = std::chrono::steady_clock::now();
+  g_mainLoopTiming.slowVfs = ElapsedMs(slowAfterNfs, slowAfterVfs);
+#endif
 
   CServiceBroker::GetMediaManager().ProcessEvents();
+#ifdef KODI_TEGRA_MAINLOOP_STALL_LOG
+  const auto slowAfterMedia = std::chrono::steady_clock::now();
+  g_mainLoopTiming.slowMedia = ElapsedMs(slowAfterVfs, slowAfterMedia);
+#endif
 
   // if we don't render the gui there's no reason to start the screensaver.
   // that way the screensaver won't kick in if we maximize the XBMC window
