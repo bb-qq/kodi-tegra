@@ -176,6 +176,7 @@ protected:
   CCriticalSection m_presentlock;
   CCriticalSection m_datalock;
   bool m_bTriggerUpdateResolution = false;
+  std::atomic_bool m_discardBuffersOnFlush{false};
   bool m_bRenderGUI = true;
   bool m_renderedDebugOverlay = false;
   bool m_renderDebug = false;
@@ -216,7 +217,7 @@ protected:
   std::atomic_int m_videoDelay = {};
 
   int m_QueueSize = 2;
-  int m_QueueSkip = 0;
+  std::atomic_int m_QueueSkip{0};
 
   struct SPresent
   {

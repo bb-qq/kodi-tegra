@@ -360,6 +360,10 @@ void CRenderManager::FrameMove()
 
 void CRenderManager::PreInit()
 {
+  // Autoplay can reuse this player before the previous EOF flush is dispatched.
+  if (m_discardBuffersOnFlush)
+    Flush(true, false);
+
   {
     std::unique_lock lock(m_statelock);
     if (m_renderState != STATE_UNCONFIGURED)
@@ -422,9 +426,6 @@ void CRenderManager::UnInit()
 
 bool CRenderManager::Flush(bool wait, bool saveBuffers)
 {
-  if (!m_pRenderer)
-    return true;
-
   if (CServiceBroker::GetAppMessenger()->IsProcessThread())
   {
     CLog::Log(LOGDEBUG, "{} - flushing renderer", __FUNCTION__);
@@ -440,6 +441,8 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
 
     if (m_pRenderer)
     {
+      if (m_discardBuffersOnFlush.exchange(false))
+        saveBuffers = false;
       m_overlays.Flush();
       m_debugRenderer.Flush();
 
@@ -454,13 +457,20 @@ bool CRenderManager::Flush(bool wait, bool saveBuffers)
         for (int i = 1; i < m_QueueSize; i++)
           m_free.push_back(i);
       }
-
-      m_flushEvent.Set();
     }
+    m_flushEvent.Set();
   }
   else
   {
-    m_flushEvent.Reset();
+    {
+      std::unique_lock lock(m_statelock);
+      if (!m_pRenderer)
+        return true;
+      // A display refresh must not turn a pending file teardown into a preserving flush.
+      if (!saveBuffers)
+        m_discardBuffersOnFlush = true;
+      m_flushEvent.Reset();
+    }
     CServiceBroker::GetAppMessenger()->PostMsg(TMSG_RENDERER_FLUSH);
     if (wait)
     {
@@ -502,6 +512,7 @@ void CRenderManager::CreateRenderer()
 
 void CRenderManager::DeleteRenderer()
 {
+  m_discardBuffersOnFlush = false;
   if (m_pRenderer)
   {
     CLog::Log(LOGDEBUG, "{} - deleting renderer", __FUNCTION__);

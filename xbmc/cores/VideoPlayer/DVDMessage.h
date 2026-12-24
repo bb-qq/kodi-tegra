@@ -38,6 +38,7 @@ public:
     // player core related messages (cVideoPlayer.cpp)
     PLAYER_SET_AUDIOSTREAM,         //
     PLAYER_SET_VIDEOSTREAM,         //
+    PLAYER_REOPEN_VIDEOSTREAM,      // reopen current video stream (e.g. upscaler toggle)
     PLAYER_SET_SUBTITLESTREAM,      //
     PLAYER_SET_SUBTITLESTREAM_VISIBLE, //
     PLAYER_SET_STATE,               // restore the VideoPlayer to a certain state

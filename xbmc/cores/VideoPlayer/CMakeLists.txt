@@ -70,3 +70,7 @@ if("webos" IN_LIST CORE_PLATFORM_NAME_LC)
 endif()
 
 core_add_library(VideoPlayer)
+
+if(CORE_SYSTEM_NAME STREQUAL android AND KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+  target_compile_definitions(VideoPlayer PRIVATE KODI_ENABLE_MEDIACODEC_VULKAN_EXPERIMENT)
+endif()
