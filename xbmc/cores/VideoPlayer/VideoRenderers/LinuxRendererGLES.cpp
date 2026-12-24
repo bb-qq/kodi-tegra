@@ -2208,7 +2208,7 @@ bool CLinuxRendererGLES::Supports(ESCALINGMETHOD method) const
 CRenderInfo CLinuxRendererGLES::GetRenderInfo()
 {
   CRenderInfo info;
-  info.max_buffer_size = NUM_BUFFERS;
+  info.max_buffer_size = std::min(NUM_BUFFERS, 6);
 
   return info;
 }
