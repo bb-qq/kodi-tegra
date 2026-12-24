@@ -47,9 +47,11 @@ endif()
 
 if(CORE_SYSTEM_NAME STREQUAL android)
   list(APPEND SOURCES RendererMediaCodec.cpp
-                      RendererMediaCodecSurface.cpp)
+                      RendererMediaCodecSurface.cpp
+                      MediaCodecVulkanSlotTracker.cpp)
   list(APPEND HEADERS RendererMediaCodec.h
-                      RendererMediaCodecSurface.h)
+                      RendererMediaCodecSurface.h
+                      MediaCodecVulkanSlotTracker.h)
 endif()
 
 if("gbm" IN_LIST CORE_PLATFORM_NAME_LC OR "wayland" IN_LIST CORE_PLATFORM_NAME_LC)
