@@ -118,55 +118,41 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
     }
   }
 
-  CLog::Log(LOGDEBUG, "[WHITELIST] Searching for an exact resolution with an exact refresh rate");
+  const RESOLUTION_INFO desktop_info =
+      CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo(
+          CDisplaySettings::GetInstance().GetCurrentResolution());
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  const bool skipExactMatchForUpscaler =
+      settings && settings->GetBool(CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALER) &&
+      !MatchesMode(width, height, desktop_info) && width <= desktop_info.iScreenWidth &&
+      height <= desktop_info.iScreenHeight;
 
-  unsigned int penalty = std::numeric_limits<unsigned int>::max();
-  bool found = false;
-
-  for (const auto& mode : indexList)
-  {
-    auto i = CDisplaySettings::GetInstance().GetResFromString(mode.asString());
-    const RESOLUTION_INFO info = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo(i);
-
-    // allow resolutions that are exact and have the correct refresh rate
-    if (MatchesMode(width, height, info) &&
-        (info.dwFlags & D3DPRESENTFLAG_MODEMASK) == (curr.dwFlags & D3DPRESENTFLAG_MODEMASK) &&
-        MathUtils::FloatEquals(info.fRefreshRate, fps, 0.01f))
-    {
-      CLog::Log(LOGDEBUG,
-                "[WHITELIST] Matched an exact resolution with an exact refresh rate {} ({})",
-                info.strMode, i);
-      unsigned int pen = abs(info.iScreenHeight - height) + abs(info.iScreenWidth - width);
-      if (pen < penalty)
-      {
-        resolution = i;
-        found = true;
-        penalty = pen;
-      }
-    }
-  }
-
-  if (!found)
-    CLog::Log(LOGDEBUG, "[WHITELIST] No match for an exact resolution with an exact refresh rate");
-
-  if (noWhiteList || CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
-          SETTING_VIDEOSCREEN_WHITELIST_DOUBLEREFRESHRATE))
+  if (skipExactMatchForUpscaler)
   {
     CLog::Log(LOGDEBUG,
-              "[WHITELIST] Searching for an exact resolution with double the refresh rate");
+              "[WHITELIST] Skipping exact resolution match ({}x{}) to preserve desktop "
+              "resolution ({}x{}) for advanced upscaler",
+              width, height, desktop_info.iScreenWidth, desktop_info.iScreenHeight);
+  }
+  else
+  {
+    CLog::Log(LOGDEBUG, "[WHITELIST] Searching for an exact resolution with an exact refresh rate");
+
+    unsigned int penalty = std::numeric_limits<unsigned int>::max();
+    bool found = false;
 
     for (const auto& mode : indexList)
     {
       auto i = CDisplaySettings::GetInstance().GetResFromString(mode.asString());
       const RESOLUTION_INFO info = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo(i);
 
-      // allow resolutions that are exact and have double the refresh rate
+      // allow resolutions that are exact and have the correct refresh rate
       if (MatchesMode(width, height, info) &&
           (info.dwFlags & D3DPRESENTFLAG_MODEMASK) == (curr.dwFlags & D3DPRESENTFLAG_MODEMASK) &&
-          MathUtils::FloatEquals(info.fRefreshRate, fps * 2, 0.01f))
+          MathUtils::FloatEquals(info.fRefreshRate, fps, 0.01f))
       {
         CLog::Log(LOGDEBUG,
-                  "[WHITELIST] Matched an exact resolution with double the refresh rate {} ({})",
+                  "[WHITELIST] Matched an exact resolution with an exact refresh rate {} ({})",
                   info.strMode, i);
         unsigned int pen = abs(info.iScreenHeight - height) + abs(info.iScreenWidth - width);
         if (pen < penalty)
@@ -177,54 +163,85 @@ void CResolutionUtils::FindResolutionFromWhitelist(float fps, int width, int hei
         }
       }
     }
-    if (found)
-      return;
 
-    CLog::Log(LOGDEBUG,
-              "[WHITELIST] No match for an exact resolution with double the refresh rate");
-  }
-  else if (found)
-    return;
+    if (!found)
+      CLog::Log(LOGDEBUG, "[WHITELIST] No match for an exact resolution with an exact refresh rate");
 
-  if (noWhiteList || CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
-          SETTING_VIDEOSCREEN_WHITELIST_PULLDOWN))
-  {
-    CLog::Log(LOGDEBUG,
-              "[WHITELIST] Searching for an exact resolution with a 3:2 pulldown refresh rate");
-
-    for (const auto& mode : indexList)
+    if (noWhiteList || CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+            SETTING_VIDEOSCREEN_WHITELIST_DOUBLEREFRESHRATE))
     {
-      auto i = CDisplaySettings::GetInstance().GetResFromString(mode.asString());
-      const RESOLUTION_INFO info = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo(i);
+      CLog::Log(LOGDEBUG,
+                "[WHITELIST] Searching for an exact resolution with double the refresh rate");
 
-      // allow resolutions that are exact and have 2.5 times the refresh rate
-      if (MatchesMode(width, height, info) &&
-          (info.dwFlags & D3DPRESENTFLAG_MODEMASK) == (curr.dwFlags & D3DPRESENTFLAG_MODEMASK) &&
-          MathUtils::FloatEquals(info.fRefreshRate, fps * 2.5f, 0.01f))
+      for (const auto& mode : indexList)
       {
-        CLog::Log(
-            LOGDEBUG,
-            "[WHITELIST] Matched an exact resolution with a 3:2 pulldown refresh rate {} ({})",
-            info.strMode, i);
-        unsigned int pen = abs(info.iScreenHeight - height) + abs(info.iScreenWidth - width);
-        if (pen < penalty)
+        auto i = CDisplaySettings::GetInstance().GetResFromString(mode.asString());
+        const RESOLUTION_INFO info = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo(i);
+
+        // allow resolutions that are exact and have double the refresh rate
+        if (MatchesMode(width, height, info) &&
+            (info.dwFlags & D3DPRESENTFLAG_MODEMASK) == (curr.dwFlags & D3DPRESENTFLAG_MODEMASK) &&
+            MathUtils::FloatEquals(info.fRefreshRate, fps * 2, 0.01f))
         {
-          resolution = i;
-          found = true;
-          penalty = pen;
+          CLog::Log(LOGDEBUG,
+                    "[WHITELIST] Matched an exact resolution with double the refresh rate {} ({})",
+                    info.strMode, i);
+          unsigned int pen = abs(info.iScreenHeight - height) + abs(info.iScreenWidth - width);
+          if (pen < penalty)
+          {
+            resolution = i;
+            found = true;
+            penalty = pen;
+          }
         }
       }
+      if (found)
+        return;
+
+      CLog::Log(LOGDEBUG,
+                "[WHITELIST] No match for an exact resolution with double the refresh rate");
     }
-    if (found)
+    else if (found)
       return;
 
-    CLog::Log(LOGDEBUG, "[WHITELIST] No match for a resolution with a 3:2 pulldown refresh rate");
+    if (noWhiteList || CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+            SETTING_VIDEOSCREEN_WHITELIST_PULLDOWN))
+    {
+      CLog::Log(LOGDEBUG,
+                "[WHITELIST] Searching for an exact resolution with a 3:2 pulldown refresh rate");
+
+      for (const auto& mode : indexList)
+      {
+        auto i = CDisplaySettings::GetInstance().GetResFromString(mode.asString());
+        const RESOLUTION_INFO info = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo(i);
+
+        // allow resolutions that are exact and have 2.5 times the refresh rate
+        if (MatchesMode(width, height, info) &&
+            (info.dwFlags & D3DPRESENTFLAG_MODEMASK) == (curr.dwFlags & D3DPRESENTFLAG_MODEMASK) &&
+            MathUtils::FloatEquals(info.fRefreshRate, fps * 2.5f, 0.01f))
+        {
+          CLog::Log(
+              LOGDEBUG,
+              "[WHITELIST] Matched an exact resolution with a 3:2 pulldown refresh rate {} ({})",
+              info.strMode, i);
+          unsigned int pen = abs(info.iScreenHeight - height) + abs(info.iScreenWidth - width);
+          if (pen < penalty)
+          {
+            resolution = i;
+            found = true;
+            penalty = pen;
+          }
+        }
+      }
+      if (found)
+        return;
+
+      CLog::Log(LOGDEBUG, "[WHITELIST] No match for a resolution with a 3:2 pulldown refresh rate");
+    }
   }
 
 
   CLog::Log(LOGDEBUG, "[WHITELIST] Searching for a desktop resolution with an exact refresh rate");
-
-  const RESOLUTION_INFO desktop_info = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo(CDisplaySettings::GetInstance().GetCurrentResolution());
 
   for (const auto& mode : indexList)
   {
