@@ -10,6 +10,7 @@
 
 #include "utils/Map.h"
 
+#include <atomic>
 #include <optional>
 #include <string_view>
 
@@ -162,6 +163,44 @@ enum ETONEMAPMETHOD
   VS_TONEMAPMETHOD_HABLE = 3,
   VS_TONEMAPMETHOD_MAX
 };
+
+enum EADVANCEDUPSCALERPRESET
+{
+  VS_ADVANCEDUPSCALER_AUTO = 0,
+  VS_ADVANCEDUPSCALER_NORMAL = 1,
+  VS_ADVANCEDUPSCALER_HIGH = 2,
+  VS_ADVANCEDUPSCALER_EXTRA_HIGH = 3,
+  VS_ADVANCEDUPSCALER_NATIVE = 4,
+};
+
+constexpr EADVANCEDUPSCALERPRESET ResolveAdvancedUpscalerPreset(EADVANCEDUPSCALERPRESET preset,
+                                                                float fps) noexcept
+{
+  if (preset == VS_ADVANCEDUPSCALER_AUTO)
+  {
+    if (fps > 0.0f && fps <= 25.5f)
+      return VS_ADVANCEDUPSCALER_EXTRA_HIGH;
+    if (fps > 0.0f && fps <= 30.5f)
+      return VS_ADVANCEDUPSCALER_HIGH;
+    return VS_ADVANCEDUPSCALER_NORMAL;
+  }
+  return preset;
+}
+
+enum EADVANCEDUPSCALERMODE
+{
+  VS_ADVANCEDUPSCALERMODE_AUTO = 0,
+  VS_ADVANCEDUPSCALERMODE_ANIME = 1,
+  VS_ADVANCEDUPSCALERMODE_MOVIE = 2,
+};
+
+// Shared lock-free active content mode reported by the Vulkan upscaler for OSD display:
+// 0 = Unknown / Inactive, 1 = Anime, 2 = Live-Action.
+inline std::atomic<int>& AdvancedUpscalerActiveContentMode() noexcept
+{
+  static std::atomic<int> mode{0};
+  return mode;
+}
 
 template<>
 struct fmt::formatter<ETONEMAPMETHOD> : fmt::formatter<std::string_view>

@@ -422,6 +422,8 @@
       <o>PlayerProcessInfo</o>
       <o mod="ctrl,shift">PlayerDebug</o>
       <o mod="alt">PlayerDebugVideo</o>
+      <n>SetAdvancedUpscalerPreset(native)</n>
+      <u>SetAdvancedUpscalerPreset(auto)</u>
       <z>AspectRatio</z>
       <zoom>AspectRatio</zoom>
       <t>ShowSubtitles</t>

@@ -20,6 +20,8 @@
 #include "application/Application.h"
 #include "application/ApplicationPlayer.h"
 #include "application/ApplicationPowerHandling.h"
+#include "cores/VideoSettings.h"
+#include "dialogs/GUIDialogKaiToast.h"
 #include "guilib/GUIComponent.h"
 #include "guilib/GUIWindowManager.h"
 #include "input/actions/Action.h"
@@ -918,6 +920,34 @@ static int SubtitleShiftDown(const std::vector<std::string>& params)
 /// \table_end
 ///
 
+static int SetAdvancedUpscalerPreset(const std::vector<std::string>& params)
+{
+  EADVANCEDUPSCALERPRESET preset;
+  const char* label = nullptr;
+  if (StringUtils::EqualsNoCase(params[0], "native"))
+  {
+    preset = VS_ADVANCEDUPSCALER_NATIVE;
+    label = "Native Passthrough";
+  }
+  else if (StringUtils::EqualsNoCase(params[0], "auto"))
+  {
+    preset = VS_ADVANCEDUPSCALER_AUTO;
+    label = "Auto";
+  }
+  else
+    return -1;
+
+  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+  if (settings && settings->GetBool(CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALER) &&
+      settings->GetInt(CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALERPRESET) != preset &&
+      settings->SetInt(CSettings::SETTING_VIDEOPLAYER_ADVANCEDUPSCALERPRESET, preset))
+  {
+    // Do not persist hotkey toggles to guisettings.xml; show feedback toast instead.
+    CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Info, "Upscaler", label, 2000, false);
+  }
+  return 0;
+}
+
 // clang-format off
 CBuiltins::CommandMap CPlayerBuiltins::GetOperations() const
 {
@@ -932,6 +962,7 @@ CBuiltins::CommandMap CPlayerBuiltins::GetOperations() const
            {"queuemedia",          {"Queue the specified media in video or music playlist", 1, QueueMedia, QueueMediaEx}},
            {"playwith",            {"Play the selected item with the specified core", 1, PlayWith}},
            {"seek",                {"Performs a seek in seconds on the current playing media file", 1, Seek}},
+           {"setadvancedupscalerpreset", {"Select the Native or Auto advanced upscaler preset", 1, SetAdvancedUpscalerPreset}},
            {"subtitleshiftup",     {"Shift up the subtitle position", 0, SubtitleShiftUp}},
            {"subtitleshiftdown",   {"Shift down the subtitle position", 0, SubtitleShiftDown}},
          };
