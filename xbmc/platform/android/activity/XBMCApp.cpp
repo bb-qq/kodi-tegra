@@ -1192,6 +1192,66 @@ void CXBMCApp::SetSystemVolume(float percent)
     android_printf("CXBMCApp::SetSystemVolume: Could not get Audio Manager");
 }
 
+bool CXBMCApp::IsSystemAudioMuted()
+{
+  CJNIAudioManager audioManager(getSystemService(CJNIContext::AUDIO_SERVICE));
+  if (!audioManager)
+    return false;
+
+  JNIEnv* env = xbmc_jnienv();
+  jobject raw = audioManager.get_raw();
+  if (!env || !raw)
+    return false;
+
+  jclass cls = env->GetObjectClass(raw);
+  if (!cls)
+    return false;
+
+  bool muted = false;
+  jmethodID mid = env->GetMethodID(cls, "isStreamMute", "(I)Z");
+  if (mid)
+    muted = env->CallBooleanMethod(raw, mid, static_cast<jint>(CJNIAudioManager::STREAM_MUSIC)) !=
+            JNI_FALSE;
+  if (env->ExceptionCheck())
+  {
+    env->ExceptionClear();
+    muted = false;
+  }
+  env->DeleteLocalRef(cls);
+  return muted;
+}
+
+void CXBMCApp::SetSystemAudioMute(bool mute)
+{
+  CJNIAudioManager audioManager(getSystemService(CJNIContext::AUDIO_SERVICE));
+  if (!audioManager)
+    return;
+
+  JNIEnv* env = xbmc_jnienv();
+  jobject raw = audioManager.get_raw();
+  if (!env || !raw)
+    return;
+
+  jclass cls = env->GetObjectClass(raw);
+  if (!cls)
+    return;
+
+  constexpr jint kAdjustMute = -100;
+  constexpr jint kAdjustUnmute = 100;
+  jmethodID mid = env->GetMethodID(cls, "adjustStreamVolume", "(III)V");
+  if (mid)
+  {
+    env->CallVoidMethod(raw, mid, static_cast<jint>(CJNIAudioManager::STREAM_MUSIC),
+                        mute ? kAdjustMute : kAdjustUnmute, static_cast<jint>(0));
+  }
+  if (env->ExceptionCheck())
+  {
+    env->ExceptionDescribe();
+    env->ExceptionClear();
+  }
+  env->DeleteLocalRef(cls);
+}
+
 void CXBMCApp::onReceive(CJNIIntent intent)
 {
   std::string action = intent.getAction();

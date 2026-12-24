@@ -84,5 +84,7 @@ protected:
 private:
   bool m_HdmiModeTriggered = false;
   bool m_dispModesUpdatePending = false;
+  bool m_modeChangeMuted = false;
   void UpdateResolutions(bool bUpdateDesktopRes);
+  void MuteForModeChange(bool mute);
 };
