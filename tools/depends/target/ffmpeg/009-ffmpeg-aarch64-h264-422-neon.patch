@@ -1,0 +1,1175 @@
+--- a/libavcodec/aarch64/h264dsp_init_aarch64.c
++++ b/libavcodec/aarch64/h264dsp_init_aarch64.c
+@@ -19,11 +19,17 @@
+  */
+ 
+ #include <stdint.h>
++#include <string.h>
+ 
+ #include "libavutil/attributes.h"
+ #include "libavutil/cpu.h"
+ #include "libavutil/aarch64/cpu.h"
+ #include "libavcodec/h264dsp.h"
++
++#if HAVE_NEON
++#include <arm_neon.h>
++#include "libavcodec/h264_parse.h"
++#endif
+ 
+ void ff_h264_v_loop_filter_luma_neon(uint8_t *pix, ptrdiff_t stride, int alpha,
+                                      int beta, int8_t *tc0);
+@@ -106,6 +112,448 @@
+ void ff_h264_h_loop_filter_chroma_mbaff_intra_neon_10(uint8_t *pix, ptrdiff_t stride,
+                                                       int alpha, int beta);
+ 
++#if HAVE_NEON
++static inline void idct4_10(int32x4_t *a, int32x4_t *b,
++                            int32x4_t *c, int32x4_t *d)
++{
++    const int32x4_t z0 = vaddq_s32(*a, *c);
++    const int32x4_t z1 = vsubq_s32(*a, *c);
++    const int32x4_t z2 = vsubq_s32(vshrq_n_s32(*b, 1), *d);
++    const int32x4_t z3 = vaddq_s32(*b, vshrq_n_s32(*d, 1));
++
++    *a = vaddq_s32(z0, z3);
++    *b = vaddq_s32(z1, z2);
++    *c = vsubq_s32(z1, z2);
++    *d = vsubq_s32(z0, z3);
++}
++
++static inline void add_residual_10(uint16_t *dst, int32x4_t residual)
++{
++    const int32x4_t pixels = vreinterpretq_s32_u32(vmovl_u16(vld1_u16(dst)));
++    const uint16x4_t sum = vqmovun_s32(vaddq_s32(residual, pixels));
++    vst1_u16(dst, vmin_u16(sum, vdup_n_u16(1023)));
++}
++
++static inline void transpose4_10(int32x4_t *a, int32x4_t *b,
++                                 int32x4_t *c, int32x4_t *d)
++{
++    const int32x4x2_t ab = vtrnq_s32(*a, *b);
++    const int32x4x2_t cd = vtrnq_s32(*c, *d);
++
++    *a = vcombine_s32(vget_low_s32(ab.val[0]), vget_low_s32(cd.val[0]));
++    *b = vcombine_s32(vget_low_s32(ab.val[1]), vget_low_s32(cd.val[1]));
++    *c = vcombine_s32(vget_high_s32(ab.val[0]), vget_high_s32(cd.val[0]));
++    *d = vcombine_s32(vget_high_s32(ab.val[1]), vget_high_s32(cd.val[1]));
++}
++
++static inline void idct_add_10(uint8_t *dst, int32_t *block, int stride)
++{
++    int32x4_t a = vld1q_s32(block);
++    int32x4_t b = vld1q_s32(block + 4);
++    int32x4_t c = vld1q_s32(block + 8);
++    int32x4_t d = vld1q_s32(block + 12);
++
++    a = vaddq_s32(a, vsetq_lane_s32(32, vdupq_n_s32(0), 0));
++    idct4_10(&a, &b, &c, &d);
++    transpose4_10(&a, &b, &c, &d);
++    idct4_10(&a, &b, &c, &d);
++
++    add_residual_10((uint16_t *)dst, vshrq_n_s32(a, 6));
++    add_residual_10((uint16_t *)(dst + stride), vshrq_n_s32(b, 6));
++    add_residual_10((uint16_t *)(dst + 2 * stride), vshrq_n_s32(c, 6));
++    add_residual_10((uint16_t *)(dst + 3 * stride), vshrq_n_s32(d, 6));
++    vst1q_s32(block, vdupq_n_s32(0));
++    vst1q_s32(block + 4, vdupq_n_s32(0));
++    vst1q_s32(block + 8, vdupq_n_s32(0));
++    vst1q_s32(block + 12, vdupq_n_s32(0));
++}
++
++static av_always_inline void idct8_1d_10(int32x4_t x[8])
++{
++    const int32x4_t a0 = vaddq_s32(x[0], x[4]);
++    const int32x4_t a2 = vsubq_s32(x[0], x[4]);
++    const int32x4_t a4 = vsubq_s32(vshrq_n_s32(x[2], 1), x[6]);
++    const int32x4_t a6 = vaddq_s32(vshrq_n_s32(x[6], 1), x[2]);
++    const int32x4_t b0 = vaddq_s32(a0, a6);
++    const int32x4_t b2 = vaddq_s32(a2, a4);
++    const int32x4_t b4 = vsubq_s32(a2, a4);
++    const int32x4_t b6 = vsubq_s32(a0, a6);
++
++    const int32x4_t a1 = vsubq_s32(vsubq_s32(vsubq_s32(x[5], x[3]), x[7]),
++                                   vshrq_n_s32(x[7], 1));
++    const int32x4_t a3 = vsubq_s32(vsubq_s32(vaddq_s32(x[1], x[7]), x[3]),
++                                   vshrq_n_s32(x[3], 1));
++    const int32x4_t a5 = vaddq_s32(vaddq_s32(vsubq_s32(x[7], x[1]), x[5]),
++                                   vshrq_n_s32(x[5], 1));
++    const int32x4_t a7 = vaddq_s32(vaddq_s32(vaddq_s32(x[3], x[5]), x[1]),
++                                   vshrq_n_s32(x[1], 1));
++    const int32x4_t b1 = vaddq_s32(vshrq_n_s32(a7, 2), a1);
++    const int32x4_t b3 = vaddq_s32(vshrq_n_s32(a5, 2), a3);
++    const int32x4_t b5 = vsubq_s32(vshrq_n_s32(a3, 2), a5);
++    const int32x4_t b7 = vsubq_s32(a7, vshrq_n_s32(a1, 2));
++
++    x[0] = vaddq_s32(b0, b7);
++    x[1] = vaddq_s32(b2, b5);
++    x[2] = vaddq_s32(b4, b3);
++    x[3] = vaddq_s32(b6, b1);
++    x[4] = vsubq_s32(b6, b1);
++    x[5] = vsubq_s32(b4, b3);
++    x[6] = vsubq_s32(b2, b5);
++    x[7] = vsubq_s32(b0, b7);
++}
++
++static void idct8_add_neon_10(uint8_t *dst, int16_t *coeff, int stride)
++{
++    int32_t *block = (int32_t *)coeff;
++    int32x4_t left[8], right[8];
++
++    for (int i = 0; i < 8; i++) {
++        left[i] = vld1q_s32(block + 8 * i);
++        right[i] = vld1q_s32(block + 8 * i + 4);
++    }
++    left[0] = vaddq_s32(left[0], vsetq_lane_s32(32, vdupq_n_s32(0), 0));
++    idct8_1d_10(left);
++    idct8_1d_10(right);
++
++    for (int i = 0; i < 8; i += 4) {
++        transpose4_10(&left[i], &left[i + 1], &left[i + 2], &left[i + 3]);
++        transpose4_10(&right[i], &right[i + 1], &right[i + 2], &right[i + 3]);
++    }
++
++    for (int col = 0; col < 8; col += 4) {
++        int32x4_t rows[8] = { left[col], left[col + 1], left[col + 2], left[col + 3],
++                              right[col], right[col + 1], right[col + 2], right[col + 3] };
++        idct8_1d_10(rows);
++        for (int y = 0; y < 8; y++)
++            add_residual_10((uint16_t *)(dst + y * stride) + col, vshrq_n_s32(rows[y], 6));
++    }
++    memset(block, 0, 64 * sizeof(*block));
++}
++
++static av_always_inline void idct_dc_10(uint8_t *dst, int32_t *block,
++                                       int stride, int size)
++{
++    const int dc = (int)((unsigned)block[0] + 32) >> 6;
++    const int32x4_t residual = vdupq_n_s32(dc);
++    block[0] = 0;
++
++    for (int y = 0; y < size; y++, dst += stride) {
++        add_residual_10((uint16_t *)dst, residual);
++        if (size == 8)
++            add_residual_10((uint16_t *)dst + 4, residual);
++    }
++}
++
++static void idct_add_neon_10(uint8_t *dst, int16_t *block, int stride)
++{
++    idct_add_10(dst, (int32_t *)block, stride);
++}
++
++static void idct_dc_add_neon_10(uint8_t *dst, int16_t *block, int stride)
++{
++    idct_dc_10(dst, (int32_t *)block, stride, 4);
++}
++
++static void idct8_dc_add_neon_10(uint8_t *dst, int16_t *block, int stride)
++{
++    idct_dc_10(dst, (int32_t *)block, stride, 8);
++}
++
++static av_always_inline void idct_luma_10(uint8_t *dst, const int *offset,
++                                         int16_t *coeff, int stride,
++                                         const uint8_t *nnzc, int step, int intra)
++{
++    int32_t *block = (int32_t *)coeff;
++    for (int i = 0; i < 16; i += step) {
++        const int nnz = nnzc[scan8[i]];
++        int32_t *const current = block + 16 * i;
++        if (intra ? nnz != 0 : nnz && (nnz != 1 || !current[0])) {
++            if (step == 4)
++                idct8_add_neon_10(dst + offset[i], (int16_t *)current, stride);
++            else
++                idct_add_10(dst + offset[i], current, stride);
++        } else if ((intra || nnz) && current[0]) {
++            idct_dc_10(dst + offset[i], current, stride, step == 4 ? 8 : 4);
++        }
++    }
++}
++
++static void idct_add16_neon_10(uint8_t *dst, const int *offset, int16_t *block,
++                              int stride, const uint8_t *nnzc)
++{
++    idct_luma_10(dst, offset, block, stride, nnzc, 1, 0);
++}
++
++static void idct_add16intra_neon_10(uint8_t *dst, const int *offset, int16_t *block,
++                                   int stride, const uint8_t *nnzc)
++{
++    idct_luma_10(dst, offset, block, stride, nnzc, 1, 1);
++}
++
++static void idct8_add4_neon_10(uint8_t *dst, const int *offset, int16_t *block,
++                              int stride, const uint8_t *nnzc)
++{
++    idct_luma_10(dst, offset, block, stride, nnzc, 4, 0);
++}
++
++static av_always_inline void idct_add8_422(uint8_t **dest, const int *block_offset,
++                                         int16_t *block, int stride,
++                                         const uint8_t nnzc[15 * 8], int high_depth)
++{
++    for (int plane = 0; plane < 2; plane++) {
++        for (int i = 0; i < 8; i++) {
++            const int coeff_index = 16 + 16 * plane + i;
++            // The lower four blocks use scan/offset entries 8–11.
++            const int index = coeff_index + (i >= 4 ? 4 : 0);
++            uint8_t *dst = dest[plane] + block_offset[index];
++            int16_t *coeff = block + 16 * coeff_index * (1 + high_depth);
++            const int nnz = nnzc[scan8[index]];
++
++            if (high_depth) {
++                int32_t *coeff32 = (int32_t *)coeff;
++
++                if (nnz) {
++                    idct_add_10(dst, coeff32, stride);
++                } else if (coeff32[0]) {
++                    idct_dc_10(dst, coeff32, stride, 4);
++                }
++            } else if (nnz) {
++                ff_h264_idct_add_neon(dst, coeff, stride);
++            } else if (coeff[0]) {
++                ff_h264_idct_dc_add_neon(dst, coeff, stride);
++            }
++        }
++    }
++}
++
++static void idct_add8_422_neon(uint8_t **dest, const int *block_offset,
++                              int16_t *block, int stride, const uint8_t nnzc[15 * 8])
++{
++    idct_add8_422(dest, block_offset, block, stride, nnzc, 0);
++}
++
++static void idct_add8_422_neon_10(uint8_t **dest, const int *block_offset,
++                                 int16_t *block, int stride, const uint8_t nnzc[15 * 8])
++{
++    idct_add8_422(dest, block_offset, block, stride, nnzc, 1);
++}
++
++static av_always_inline void transpose8_16(uint16x8_t rows[8])
++{
++    uint32x4x2_t pairs[4];
++
++    for (int i = 0; i < 4; i++) {
++        const uint16x8x2_t pair = vtrnq_u16(rows[2 * i], rows[2 * i + 1]);
++        rows[2 * i] = pair.val[0];
++        rows[2 * i + 1] = pair.val[1];
++    }
++    for (int i = 0; i < 2; i++) {
++        for (int j = 0; j < 2; j++) {
++            pairs[2 * i + j] =
++                vtrnq_u32(vreinterpretq_u32_u16(rows[4 * i + j]),
++                          vreinterpretq_u32_u16(rows[4 * i + j + 2]));
++        }
++    }
++    for (int i = 0; i < 4; i++) {
++        const uint64x2_t a = vreinterpretq_u64_u32(pairs[i & 1].val[i >> 1]);
++        const uint64x2_t b = vreinterpretq_u64_u32(pairs[(i & 1) + 2].val[i >> 1]);
++        rows[i] = vreinterpretq_u16_u64(vtrn1q_u64(a, b));
++        rows[i + 4] = vreinterpretq_u16_u64(vtrn2q_u64(a, b));
++    }
++}
++
++static av_always_inline int16x8_t limit_delta_10(int16x8_t delta, int16x8_t tc)
++{
++    return vminq_s16(vmaxq_s16(delta, vnegq_s16(tc)), tc);
++}
++
++static av_always_inline void deblock_luma8_10(uint16x8_t pixels[8],
++                                              int alpha, int beta,
++                                              int8_t tc0, int8_t tc1)
++{
++    const uint16x8_t p2 = pixels[1], p1 = pixels[2], p0 = pixels[3];
++    const uint16x8_t q0 = pixels[4], q1 = pixels[5], q2 = pixels[6];
++    const uint16x8_t limit = vdupq_n_u16(beta * 4);
++    int16x8_t tc = vcombine_s16(vdup_n_s16(tc0 * 4), vdup_n_s16(tc1 * 4));
++
++    uint16x8_t enabled = vcltq_u16(vabdq_u16(p0, q0), vdupq_n_u16(alpha * 4));
++    enabled = vandq_u16(enabled, vcltq_u16(vabdq_u16(p1, p0), limit));
++    enabled = vandq_u16(enabled, vcltq_u16(vabdq_u16(q1, q0), limit));
++    enabled = vandq_u16(enabled, vcgeq_s16(tc, vdupq_n_s16(0)));
++
++    const uint16x8_t p_inner = vandq_u16(enabled, vcltq_u16(vabdq_u16(p2, p0), limit));
++    const uint16x8_t q_inner = vandq_u16(enabled, vcltq_u16(vabdq_u16(q2, q0), limit));
++    tc = vmaxq_s16(tc, vdupq_n_s16(0));
++    const uint16x8_t center = vrhaddq_u16(p0, q0);
++    const int16x8_t dp = vreinterpretq_s16_u16(vsubq_u16(vhaddq_u16(p2, center), p1));
++    const int16x8_t dq = vreinterpretq_s16_u16(vsubq_u16(vhaddq_u16(q2, center), q1));
++
++    pixels[2] = vaddq_u16(p1, vandq_u16(p_inner, vreinterpretq_u16_s16(limit_delta_10(dp, tc))));
++    pixels[5] = vaddq_u16(q1, vandq_u16(q_inner, vreinterpretq_u16_s16(limit_delta_10(dq, tc))));
++    tc = vsubq_s16(vsubq_s16(tc, vreinterpretq_s16_u16(p_inner)),
++                   vreinterpretq_s16_u16(q_inner));
++
++    const int16x8_t diff = vreinterpretq_s16_u16(vsubq_u16(q0, p0));
++    const int16x8_t sides = vreinterpretq_s16_u16(vsubq_u16(p1, q1));
++    int16x8_t delta = vrshrq_n_s16(vaddq_s16(vshlq_n_s16(diff, 2), sides), 3);
++    delta = vandq_s16(limit_delta_10(delta, tc), vreinterpretq_s16_u16(enabled));
++
++    const int16x8_t p = vaddq_s16(vreinterpretq_s16_u16(p0), delta);
++    const int16x8_t q = vsubq_s16(vreinterpretq_s16_u16(q0), delta);
++    const int16x8_t max_pixel = vdupq_n_s16(1023);
++    const int16x8_t zero = vdupq_n_s16(0);
++    pixels[3] = vreinterpretq_u16_s16(vmaxq_s16(zero, vminq_s16(max_pixel, p)));
++    pixels[4] = vreinterpretq_u16_s16(vmaxq_s16(zero, vminq_s16(max_pixel, q)));
++}
++
++static void v_deblock_luma_neon_10(uint8_t *src, ptrdiff_t stride, int alpha,
++                                   int beta, int8_t *tc)
++{
++    uint16_t *pix = (uint16_t *)src;
++    stride /= 2;
++
++    for (int i = 0; i < 2; i++, pix += 8) {
++        if (tc[2 * i] < 0 && tc[2 * i + 1] < 0)
++            continue;
++        uint16x8_t rows[8];
++        for (int j = 1; j < 7; j++)
++            rows[j] = vld1q_u16(pix + (j - 4) * stride);
++        deblock_luma8_10(rows, alpha, beta, tc[2 * i], tc[2 * i + 1]);
++        for (int j = 2; j < 6; j++)
++            vst1q_u16(pix + (j - 4) * stride, rows[j]);
++    }
++}
++
++static void h_deblock_luma_neon_10(uint8_t *src, ptrdiff_t stride, int alpha,
++                                   int beta, int8_t *tc)
++{
++    uint16_t *pix = (uint16_t *)src;
++    stride /= 2;
++
++    for (int i = 0; i < 2; i++, pix += 8 * stride) {
++        if (tc[2 * i] < 0 && tc[2 * i + 1] < 0)
++            continue;
++        uint16x8_t rows[8];
++        for (int j = 0; j < 8; j++)
++            rows[j] = vld1q_u16(pix + j * stride - 4);
++        transpose8_16(rows);
++        deblock_luma8_10(rows, alpha, beta, tc[2 * i], tc[2 * i + 1]);
++        transpose8_16(rows);
++        for (int j = 0; j < 8; j++)
++            vst1_u16(pix + j * stride - 2, vget_low_u16(vextq_u16(rows[j], rows[j], 2)));
++    }
++}
++
++static av_always_inline void deblock_luma_intra_side_10(
++    uint16x8_t *p2, uint16x8_t *p1, uint16x8_t *p0, uint16x8_t p3,
++    uint16x8_t q0, uint16x8_t q1, uint16x8_t enabled,
++    uint16x8_t strong, uint16x8_t beta)
++{
++    strong = vandq_u16(strong, vcltq_u16(vabdq_u16(*p2, *p0), beta));
++
++    const uint16x8_t middle = vaddq_u16(*p0, q0);
++    const uint16x8_t inner = vaddq_u16(*p1, middle);
++    const uint16x8_t p1_sum = vaddq_u16(*p2, inner);
++    const uint16x8_t p2_sum = vaddq_u16(p1_sum, vshlq_n_u16(vaddq_u16(p3, *p2), 1));
++    const uint16x8_t strong_sum = vaddq_u16(vaddq_u16(p1_sum, inner), q1);
++    const uint16x8_t weak_sum = vaddq_u16(vshlq_n_u16(*p1, 1), vaddq_u16(*p0, q1));
++
++    *p2 = vbslq_u16(strong, vrshrq_n_u16(p2_sum, 3), *p2);
++    *p1 = vbslq_u16(strong, vrshrq_n_u16(p1_sum, 2), *p1);
++    *p0 = vbslq_u16(enabled, vbslq_u16(strong, vrshrq_n_u16(strong_sum, 3),
++                                      vrshrq_n_u16(weak_sum, 2)), *p0);
++}
++
++static av_always_inline int deblock_luma_intra8_10(uint16x8_t pixels[8],
++                                                   int alpha, int beta)
++{
++    const uint16x8_t p0 = pixels[3], p1 = pixels[2];
++    const uint16x8_t q0 = pixels[4], q1 = pixels[5];
++    const uint16x8_t limit = vdupq_n_u16(beta * 4);
++    const uint16x8_t diff = vabdq_u16(p0, q0);
++    uint16x8_t enabled = vcltq_u16(diff, vdupq_n_u16(alpha * 4));
++    enabled = vandq_u16(enabled, vcltq_u16(vabdq_u16(p1, p0), limit));
++    enabled = vandq_u16(enabled, vcltq_u16(vabdq_u16(q1, q0), limit));
++    if (!vmaxvq_u16(enabled))
++        return 0;
++
++    const uint16x8_t strong = vandq_u16(enabled, vcltq_u16(diff, vdupq_n_u16(alpha + 2)));
++    deblock_luma_intra_side_10(&pixels[1], &pixels[2], &pixels[3], pixels[0],
++                               q0, q1, enabled, strong, limit);
++    deblock_luma_intra_side_10(&pixels[6], &pixels[5], &pixels[4], pixels[7],
++                               p0, p1, enabled, strong, limit);
++    return 1;
++}
++
++static void v_deblock_luma_intra_neon_10(uint8_t *src, ptrdiff_t stride,
++                                         int alpha, int beta)
++{
++    uint16_t *pix = (uint16_t *)src;
++    stride /= 2;
++    for (int i = 0; i < 2; i++, pix += 8) {
++        uint16x8_t rows[8];
++        for (int j = 0; j < 8; j++)
++            rows[j] = vld1q_u16(pix + (j - 4) * stride);
++        if (deblock_luma_intra8_10(rows, alpha, beta)) {
++            for (int j = 1; j < 7; j++)
++                vst1q_u16(pix + (j - 4) * stride, rows[j]);
++        }
++    }
++}
++
++static av_always_inline void h_deblock_luma_intra_10(uint8_t *src, ptrdiff_t stride,
++                                                     int alpha, int beta, int height)
++{
++    uint16_t *pix = (uint16_t *)src;
++    stride /= 2;
++    for (int i = 0; i < height; i += 8, pix += 8 * stride) {
++        uint16x8_t rows[8];
++        for (int j = 0; j < 8; j++)
++            rows[j] = vld1q_u16(pix + j * stride - 4);
++        transpose8_16(rows);
++        if (deblock_luma_intra8_10(rows, alpha, beta)) {
++            transpose8_16(rows);
++            for (int j = 0; j < 8; j++) {
++                uint16_t *row = pix + j * stride;
++                vst1_u16(row - 3, vget_low_u16(vextq_u16(rows[j], rows[j], 1)));
++                vst1q_lane_u16(row + 1, rows[j], 5);
++                vst1q_lane_u16(row + 2, rows[j], 6);
++            }
++        }
++    }
++}
++
++static void h_deblock_luma_intra_neon_10(uint8_t *src, ptrdiff_t stride,
++                                         int alpha, int beta)
++{
++    h_deblock_luma_intra_10(src, stride, alpha, beta, 16);
++}
++
++static void h_deblock_luma_mbaff_intra_neon_10(uint8_t *src, ptrdiff_t stride,
++                                               int alpha, int beta)
++{
++    h_deblock_luma_intra_10(src, stride, alpha, beta, 8);
++}
++
++static void bipred_16x16_422_neon_10(uint8_t *const dest[3], const uint8_t *const a[3],
++                                      const uint8_t *const b[3], ptrdiff_t stride,
++                                      ptrdiff_t chroma_stride)
++{
++    for (int plane = 0; plane < 3; plane++) {
++        const ptrdiff_t step = (plane ? chroma_stride : stride) / 2;
++        const uint16_t *src0 = (const uint16_t *)a[plane];
++        const uint16_t *src1 = (const uint16_t *)b[plane];
++        uint16_t *dst = (uint16_t *)dest[plane];
++
++        for (int row = 0; row < 16; row++, dst += step, src0 += step, src1 += step) {
++            vst1q_u16(dst, vrhaddq_u16(vld1q_u16(src0), vld1q_u16(src1)));
++            if (!plane)
++                vst1q_u16(dst + 8, vrhaddq_u16(vld1q_u16(src0 + 8), vld1q_u16(src1 + 8)));
++        }
++    }
++}
++#endif
++
+ av_cold void ff_h264dsp_init_aarch64(H264DSPContext *c, const int bit_depth,
+                                      const int chroma_format_idc)
+ {
+@@ -145,10 +593,32 @@
+         c->idct_add16intra = ff_h264_idct_add16intra_neon;
+         if (chroma_format_idc <= 1)
+             c->idct_add8   = ff_h264_idct_add8_neon;
++#if HAVE_NEON
++        else if (chroma_format_idc == 2)
++            c->idct_add8   = idct_add8_422_neon;
++#endif
+         c->idct8_add       = ff_h264_idct8_add_neon;
+         c->idct8_dc_add    = ff_h264_idct8_dc_add_neon;
+         c->idct8_add4      = ff_h264_idct8_add4_neon;
+     } else if (have_neon(cpu_flags) && bit_depth == 10) {
++#if HAVE_NEON
++        c->idct_add = idct_add_neon_10;
++        c->idct_dc_add = idct_dc_add_neon_10;
++        c->idct_add16 = idct_add16_neon_10;
++        c->idct_add16intra = idct_add16intra_neon_10;
++        c->idct8_add = idct8_add_neon_10;
++        c->idct8_dc_add = idct8_dc_add_neon_10;
++        c->idct8_add4 = idct8_add4_neon_10;
++        c->v_loop_filter_luma = v_deblock_luma_neon_10;
++        c->h_loop_filter_luma = h_deblock_luma_neon_10;
++        c->v_loop_filter_luma_intra = v_deblock_luma_intra_neon_10;
++        c->h_loop_filter_luma_intra = h_deblock_luma_intra_neon_10;
++        c->h_loop_filter_luma_mbaff_intra = h_deblock_luma_mbaff_intra_neon_10;
++        if (chroma_format_idc == 2) {
++            c->idct_add8 = idct_add8_422_neon_10;
++            c->bipred_16x16_422_10 = bipred_16x16_422_neon_10;
++        }
++#endif
+         c->v_loop_filter_chroma = ff_h264_v_loop_filter_chroma_neon_10;
+         c->v_loop_filter_chroma_intra = ff_h264_v_loop_filter_chroma_intra_neon_10;
+ 
+--- a/libavcodec/aarch64/h264pred_init.c
++++ b/libavcodec/aarch64/h264pred_init.c
+@@ -24,6 +24,140 @@
+ #include "libavutil/aarch64/cpu.h"
+ #include "libavcodec/avcodec.h"
+ #include "libavcodec/h264pred.h"
++
++#if HAVE_NEON
++#include <arm_neon.h>
++
++static av_always_inline uint16x8_t load_chroma_row(const uint8_t *src, int depth)
++{
++    if (depth == 8)
++        return vmovl_u8(vld1_u8(src));
++    return vld1q_u16((const uint16_t *)src);
++}
++
++static av_always_inline void store_chroma_row(uint8_t *dst, uint16x8_t row, int depth)
++{
++    if (depth == 8)
++        vst1_u8(dst, vmovn_u16(row));
++    else
++        vst1q_u16((uint16_t *)dst, row);
++}
++
++static av_always_inline int left_chroma(const uint8_t *src, int depth)
++{
++    return depth == 8 ? src[-1] : ((const uint16_t *)src)[-1];
++}
++
++static av_always_inline void pred8x16_neon(uint8_t *src, ptrdiff_t stride,
++                                          int depth, int mode)
++{
++    if (mode == VERT_PRED8x8) {
++        const uint16x8_t row = load_chroma_row(src - stride, depth);
++        for (int y = 0; y < 16; y++)
++            store_chroma_row(src + y * stride, row, depth);
++    } else if (mode == HOR_PRED8x8) {
++        for (int y = 0; y < 16; y++, src += stride)
++            store_chroma_row(src, vdupq_n_u16(left_chroma(src, depth)), depth);
++    } else if (mode == PLANE_PRED8x8) {
++        static const int32_t columns[] = { 0, 1, 2, 3, 4, 5, 6, 7 };
++        const uint8_t *top = src - stride;
++        const uint16x8_t top_row = load_chroma_row(top, depth);
++        const int top_left = left_chroma(top, depth);
++        const int top_right = vgetq_lane_u16(top_row, 7);
++        int h = vgetq_lane_u16(top_row, 4) - vgetq_lane_u16(top_row, 2)
++              + 2 * (vgetq_lane_u16(top_row, 5) - vgetq_lane_u16(top_row, 1))
++              + 3 * (vgetq_lane_u16(top_row, 6) - vgetq_lane_u16(top_row, 0))
++              + 4 * (top_right - top_left);
++        int v = 0;
++        for (int k = 1; k <= 8; k++)
++            v += k * (left_chroma(src + (7 + k) * stride, depth) -
++                      left_chroma(src + (7 - k) * stride, depth));
++        h = (17 * h + 16) >> 5;
++        v = (5 * v + 32) >> 6;
++        const int a = 16 * (left_chroma(src + 15 * stride, depth) + top_right + 1)
++                    - 7 * v - 3 * h;
++        int32x4_t lo = vmlaq_n_s32(vdupq_n_s32(a), vld1q_s32(columns), h);
++        int32x4_t hi = vmlaq_n_s32(vdupq_n_s32(a), vld1q_s32(columns + 4), h);
++
++        for (int y = 0; y < 16; y++, src += stride) {
++            uint16x8_t row = vcombine_u16(vqshrun_n_s32(lo, 5), vqshrun_n_s32(hi, 5));
++            row = vminq_u16(row, vdupq_n_u16((1 << depth) - 1));
++            store_chroma_row(src, row, depth);
++            lo = vaddq_s32(lo, vdupq_n_s32(v));
++            hi = vaddq_s32(hi, vdupq_n_s32(v));
++        }
++    } else {
++        const int midpoint = 1 << (depth - 1);
++        const int has_top = mode == DC_PRED8x8 || mode == TOP_DC_PRED8x8 ||
++                            mode == ALZHEIMER_DC_L0T_PRED8x8 ||
++                            mode == ALZHEIMER_DC_0LT_PRED8x8;
++        int top0 = 0, top1 = 0;
++
++        if (has_top) {
++            const uint16x8_t top = load_chroma_row(src - stride, depth);
++            top0 = vaddv_u16(vget_low_u16(top));
++            top1 = vaddv_u16(vget_high_u16(top));
++        }
++
++        for (int y = 0; y < 16; y += 4) {
++            int left = 0;
++            int dc0, dc1;
++
++            if (mode != TOP_DC_PRED8x8 && mode != DC_128_PRED8x8 &&
++                (mode != ALZHEIMER_DC_L0T_PRED8x8 || y == 0) &&
++                (mode != ALZHEIMER_DC_0LT_PRED8x8 || y != 0) &&
++                (mode != ALZHEIMER_DC_L00_PRED8x8 || y != 4) &&
++                (mode != ALZHEIMER_DC_0L0_PRED8x8 || y != 0)) {
++                for (int i = 0; i < 4; i++)
++                    left += left_chroma(src + i * stride, depth);
++            }
++
++            if (mode == DC_128_PRED8x8 ||
++                (mode == ALZHEIMER_DC_L00_PRED8x8 && y == 4) ||
++                (mode == ALZHEIMER_DC_0L0_PRED8x8 && y == 0)) {
++                dc0 = dc1 = midpoint;
++            } else if (has_top) {
++                dc0 = (top0 + 2) >> 2;
++                dc1 = (top1 + 2) >> 2;
++                if (y == 0 && (mode == DC_PRED8x8 || mode == ALZHEIMER_DC_L0T_PRED8x8)) {
++                    dc0 = (top0 + left + 4) >> 3;
++                } else if (y != 0 && (mode == DC_PRED8x8 || mode == ALZHEIMER_DC_0LT_PRED8x8)) {
++                    dc0 = (left + 2) >> 2;
++                    dc1 = (top1 + left + 4) >> 3;
++                }
++            } else {
++                dc0 = dc1 = (left + 2) >> 2;
++            }
++
++            const uint16x8_t row = vcombine_u16(vdup_n_u16(dc0), vdup_n_u16(dc1));
++            for (int i = 0; i < 4; i++, src += stride)
++                store_chroma_row(src, row, depth);
++        }
++    }
++}
++
++#define PRED8X16_MODES(X, depth)                       \
++    X(vert, VERT_PRED8x8, depth)                       \
++    X(hor, HOR_PRED8x8, depth)                         \
++    X(plane, PLANE_PRED8x8, depth)                     \
++    X(dc, DC_PRED8x8, depth)                           \
++    X(dc128, DC_128_PRED8x8, depth)                    \
++    X(left_dc, LEFT_DC_PRED8x8, depth)                 \
++    X(top_dc, TOP_DC_PRED8x8, depth)                   \
++    X(l0t, ALZHEIMER_DC_L0T_PRED8x8, depth)             \
++    X(0lt, ALZHEIMER_DC_0LT_PRED8x8, depth)             \
++    X(l00, ALZHEIMER_DC_L00_PRED8x8, depth)             \
++    X(0l0, ALZHEIMER_DC_0L0_PRED8x8, depth)
++
++#define DECLARE_PRED8X16(name, mode, depth)                                 \
++    static void pred8x16_##name##_##depth(uint8_t *src, ptrdiff_t stride)    \
++    {                                                                     \
++        pred8x16_neon(src, stride, depth, mode);                           \
++    }
++PRED8X16_MODES(DECLARE_PRED8X16, 8)
++PRED8X16_MODES(DECLARE_PRED8X16, 10)
++#undef DECLARE_PRED8X16
++#endif
+ 
+ /* PERFORMANCE WARNING:
+  * These assembly optimizations have been identified as "performance regressions."
+@@ -80,6 +214,19 @@
+                                         const int bit_depth,
+                                         const int chroma_format_idc)
+ {
++#if HAVE_NEON
++#define ASSIGN_PRED8X16(name, mode, depth) h->pred8x8[mode] = pred8x16_##name##_##depth;
++    if (codec_id == AV_CODEC_ID_H264 && chroma_format_idc == 2) {
++        if (bit_depth == 8) {
++            PRED8X16_MODES(ASSIGN_PRED8X16, 8)
++        } else if (bit_depth == 10) {
++            PRED8X16_MODES(ASSIGN_PRED8X16, 10)
++        }
++    }
++#undef ASSIGN_PRED8X16
++#undef PRED8X16_MODES
++#endif
++
+     if (bit_depth == 8) {
+         if (chroma_format_idc <= 1) {
+ #if ENABLE_INEFFICIENT_ASM
+--- a/libavcodec/aarch64/h264chroma_init_aarch64.c
++++ b/libavcodec/aarch64/h264chroma_init_aarch64.c
+@@ -28,6 +28,90 @@
+ 
+ #include "config.h"
+ 
++#if HAVE_NEON
++#include <arm_neon.h>
++
++static av_always_inline uint16x8_t chroma_load_10(const uint16_t *src, int width)
++{
++    if (width == 8)
++        return vld1q_u16(src);
++    if (width == 4)
++        return vcombine_u16(vld1_u16(src), vdup_n_u16(0));
++    uint16x4_t row = vld1_lane_u16(src, vdup_n_u16(0), 0);
++    return vcombine_u16(vld1_lane_u16(src + 1, row, 1), vdup_n_u16(0));
++}
++
++static av_always_inline void chroma_store_10(uint16_t *dst, uint16x8_t row,
++                                            int width, int avg)
++{
++    if (avg)
++        row = vrhaddq_u16(row, chroma_load_10(dst, width));
++    if (width == 8) {
++        vst1q_u16(dst, row);
++    } else if (width == 4) {
++        vst1_u16(dst, vget_low_u16(row));
++    } else {
++        vst1q_lane_u16(dst, row, 0);
++        vst1q_lane_u16(dst + 1, row, 1);
++    }
++}
++
++static av_always_inline uint16x8_t chroma_horizontal_10(const uint16_t *src,
++                                                       int width, int x)
++{
++    return vmlaq_n_u16(vmulq_n_u16(chroma_load_10(src, width), 8 - x),
++                       chroma_load_10(src + 1, width), x);
++}
++
++static av_always_inline void chroma_mc_10(uint8_t *dst8, const uint8_t *src8,
++                                         ptrdiff_t stride, int height, int x,
++                                         int y, int width, int avg)
++{
++    uint16_t *dst = (uint16_t *)dst8;
++    const uint16_t *src = (const uint16_t *)src8;
++    stride /= 2;
++
++    if (x && y) {
++        uint16x8_t top = chroma_horizontal_10(src, width, x);
++        for (int row = 0; row < height; row++, dst += stride) {
++            src += stride;
++            const uint16x8_t bottom = chroma_horizontal_10(src, width, x);
++            const uint16x8_t sum = vmlaq_n_u16(vmulq_n_u16(top, 8 - y), bottom, y);
++            chroma_store_10(dst, vrshrq_n_u16(sum, 6), width, avg);
++            top = bottom;
++        }
++    } else if (x || y) {
++        const int frac = x + y;
++        const ptrdiff_t step = x ? 1 : stride;
++        for (int row = 0; row < height; row++, src += stride, dst += stride) {
++            const uint16x8_t sum =
++                vmlaq_n_u16(vmulq_n_u16(chroma_load_10(src, width), 8 - frac),
++                            chroma_load_10(src + step, width), frac);
++            chroma_store_10(dst, vrshrq_n_u16(sum, 3), width, avg);
++        }
++    } else {
++        for (int row = 0; row < height; row++, src += stride, dst += stride)
++            chroma_store_10(dst, chroma_load_10(src, width), width, avg);
++    }
++}
++
++#define CHROMA_MC_10(op, avg, width)                                         \
++    static void op##_chroma##width##_neon_10(uint8_t *dst, const uint8_t *src, \
++                                            ptrdiff_t stride, int height,    \
++                                            int x, int y)                    \
++    {                                                                       \
++        chroma_mc_10(dst, src, stride, height, x, y, width, avg);             \
++    }
++
++CHROMA_MC_10(put, 0, 8)
++CHROMA_MC_10(put, 0, 4)
++CHROMA_MC_10(put, 0, 2)
++CHROMA_MC_10(avg, 1, 8)
++CHROMA_MC_10(avg, 1, 4)
++CHROMA_MC_10(avg, 1, 2)
++#undef CHROMA_MC_10
++#endif
++
+ void ff_put_h264_chroma_mc8_neon(uint8_t *dst, const uint8_t *src, ptrdiff_t stride,
+                                  int h, int x, int y);
+ void ff_put_h264_chroma_mc4_neon(uint8_t *dst, const uint8_t *src, ptrdiff_t stride,
+@@ -56,4 +140,14 @@
+         c->avg_h264_chroma_pixels_tab[1] = ff_avg_h264_chroma_mc4_neon;
+         c->avg_h264_chroma_pixels_tab[2] = ff_avg_h264_chroma_mc2_neon;
+     }
++#if HAVE_NEON
++    if (have_neon(cpu_flags) && bit_depth == 10) {
++        c->put_h264_chroma_pixels_tab[0] = put_chroma8_neon_10;
++        c->put_h264_chroma_pixels_tab[1] = put_chroma4_neon_10;
++        c->put_h264_chroma_pixels_tab[2] = put_chroma2_neon_10;
++        c->avg_h264_chroma_pixels_tab[0] = avg_chroma8_neon_10;
++        c->avg_h264_chroma_pixels_tab[1] = avg_chroma4_neon_10;
++        c->avg_h264_chroma_pixels_tab[2] = avg_chroma2_neon_10;
++    }
++#endif
+ }
+--- a/libavcodec/aarch64/h264qpel_init_aarch64.c
++++ b/libavcodec/aarch64/h264qpel_init_aarch64.c
+@@ -26,6 +26,10 @@
+ #include "libavutil/cpu.h"
+ #include "libavutil/aarch64/cpu.h"
+ #include "libavcodec/h264qpel.h"
++
++#if HAVE_NEON
++#include "h264qpel_neon_10.h"
++#endif
+ 
+ void ff_put_h264_qpel16_mc00_neon(uint8_t *dst, const uint8_t *src, ptrdiff_t stride);
+ void ff_put_h264_qpel16_mc10_neon(uint8_t *dst, const uint8_t *src, ptrdiff_t stride);
+@@ -255,5 +259,8 @@
+         c->avg_h264_qpel_pixels_tab[1][12] = ff_avg_h264_qpel8_mc03_neon_10;
+         c->avg_h264_qpel_pixels_tab[1][13] = ff_avg_h264_qpel8_mc13_neon_10;
+         c->avg_h264_qpel_pixels_tab[1][15] = ff_avg_h264_qpel8_mc33_neon_10;
++#if HAVE_NEON
++        h264qpel_init_missing_neon_10(c);
++#endif
+     }
+ }
+--- /dev/null
++++ b/libavcodec/aarch64/h264qpel_neon_10.h
+@@ -0,0 +1,194 @@
++/*
++ * AArch64 NEON H.264 10-bit quarter-pixel motion compensation
++ *
++ * This file is part of FFmpeg.
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++
++#include <arm_neon.h>
++
++static av_always_inline uint16x8_t qpel_load_10(const uint16_t *src, int width)
++{
++    if (width == 4)
++        return vcombine_u16(vld1_u16(src), vdup_n_u16(0));
++    return vld1q_u16(src);
++}
++
++static av_always_inline int16x8_t qpel_tap_10(uint16x8_t a, uint16x8_t b,
++                                              uint16x8_t c, uint16x8_t d,
++                                              uint16x8_t e, uint16x8_t f)
++{
++    uint16x8_t sum = vaddq_u16(a, f);
++    sum = vmlsq_n_u16(sum, vaddq_u16(b, e), 5);
++    sum = vmlaq_n_u16(sum, vaddq_u16(c, d), 20);
++    // Center the unrounded result on 512 * 32 so it fits in signed 16 bits.
++    return vreinterpretq_s16_u16(vsubq_u16(sum, vdupq_n_u16(512 * 32)));
++}
++
++static av_always_inline int16x8_t qpel_h_10(const uint16_t *src, int width)
++{
++    if (width == 4)
++        return qpel_tap_10(qpel_load_10(src - 2, 4), qpel_load_10(src - 1, 4),
++                           qpel_load_10(src, 4), qpel_load_10(src + 1, 4),
++                           qpel_load_10(src + 2, 4), qpel_load_10(src + 3, 4));
++
++    const uint16x8_t first = vld1q_u16(src - 2);
++    const uint16x8_t last = vld1q_u16(src + 3);
++    const uint16x8_t tail = vextq_u16(last, last, 3);
++    return qpel_tap_10(first, vextq_u16(first, tail, 1), vextq_u16(first, tail, 2),
++                      vextq_u16(first, tail, 3), vextq_u16(first, tail, 4), last);
++}
++
++static av_always_inline int16x8_t qpel_v_10(const uint16_t *src, ptrdiff_t stride,
++                                            int width)
++{
++    return qpel_tap_10(qpel_load_10(src - 2 * stride, width),
++                      qpel_load_10(src - stride, width), qpel_load_10(src, width),
++                      qpel_load_10(src + stride, width),
++                      qpel_load_10(src + 2 * stride, width),
++                      qpel_load_10(src + 3 * stride, width));
++}
++
++static av_always_inline int16x4_t qpel_diagonal_10(int16x4_t a, int16x4_t b,
++                                                   int16x4_t c, int16x4_t d,
++                                                   int16x4_t e, int16x4_t f)
++{
++    int32x4_t sum = vaddl_s16(a, f);
++    sum = vmlsq_n_s32(sum, vaddl_s16(b, e), 5);
++    sum = vmlaq_n_s32(sum, vaddl_s16(c, d), 20);
++    return vrshrn_n_s32(sum, 10);
++}
++
++static av_always_inline uint16x8_t qpel_clip_10(int16x8_t centered)
++{
++    const int16x8_t sample = vaddq_s16(centered, vdupq_n_s16(512));
++    return vreinterpretq_u16_s16(vminq_s16(vmaxq_s16(sample, vdupq_n_s16(0)),
++                                          vdupq_n_s16(1023)));
++}
++
++static av_always_inline void qpel_mc_10(uint8_t *dst8, const uint8_t *src8,
++                                       ptrdiff_t stride, int size, int x, int y,
++                                       int avg)
++{
++    const uint16_t *src = (const uint16_t *)src8;
++    uint16_t *dst = (uint16_t *)dst8;
++    const int width = size == 4 ? 4 : 8;
++    const int diagonal = x && y && (x == 2 || y == 2);
++    stride /= 2;
++
++    for (int col = 0; col < size; col += width) {
++        const uint16_t *input = src + col;
++        uint16_t *output = dst + col;
++        int16x8_t a, b, c, d, e;
++
++        if (diagonal) {
++            a = qpel_h_10(input - 2 * stride, width);
++            b = qpel_h_10(input - stride, width);
++            c = qpel_h_10(input, width);
++            d = qpel_h_10(input + stride, width);
++            e = qpel_h_10(input + 2 * stride, width);
++        }
++        for (int row = 0; row < size; row++, input += stride, output += stride) {
++            uint16x8_t pixels;
++            if (diagonal) {
++                const int16x8_t f = qpel_h_10(input + 3 * stride, width);
++                const int16x4_t lo = qpel_diagonal_10(vget_low_s16(a), vget_low_s16(b),
++                                                      vget_low_s16(c), vget_low_s16(d),
++                                                      vget_low_s16(e), vget_low_s16(f));
++                int16x4_t hi = vdup_n_s16(0);
++                if (width == 8)
++                    hi = qpel_diagonal_10(vget_high_s16(a), vget_high_s16(b),
++                                          vget_high_s16(c), vget_high_s16(d),
++                                          vget_high_s16(e), vget_high_s16(f));
++                pixels = qpel_clip_10(vcombine_s16(lo, hi));
++                if (y & 1)
++                    pixels = vrhaddq_u16(pixels, qpel_clip_10(vrshrq_n_s16(y == 1 ? c : d, 5)));
++                if (x & 1)
++                    pixels = vrhaddq_u16(pixels, qpel_clip_10(vrshrq_n_s16(
++                                                   qpel_v_10(input + (x == 3), stride, width), 5)));
++                a = b;
++                b = c;
++                c = d;
++                d = e;
++                e = f;
++            } else if (x && y) {
++                const int16x8_t h = qpel_h_10(input + (y == 3 ? stride : 0), width);
++                const int16x8_t v = qpel_v_10(input + (x == 3), stride, width);
++                pixels = vrhaddq_u16(qpel_clip_10(vrshrq_n_s16(h, 5)),
++                                     qpel_clip_10(vrshrq_n_s16(v, 5)));
++            } else if (x || y) {
++                const int16x8_t half = x ? qpel_h_10(input, width) :
++                                          qpel_v_10(input, stride, width);
++                pixels = qpel_clip_10(vrshrq_n_s16(half, 5));
++                if ((x | y) & 1)
++                    pixels = vrhaddq_u16(pixels, qpel_load_10(
++                                             input + (x == 3) + (y == 3 ? stride : 0), width));
++            } else {
++                pixels = qpel_load_10(input, width);
++            }
++            if (avg)
++                pixels = vrhaddq_u16(pixels, qpel_load_10(output, width));
++            if (width == 4)
++                vst1_u16(output, vget_low_u16(pixels));
++            else
++                vst1q_u16(output, pixels);
++        }
++    }
++}
++
++#define QPEL_DIAGONAL_10(X, size, index) \
++    X(size, index, 2, 1)               \
++    X(size, index, 1, 2)               \
++    X(size, index, 2, 2)               \
++    X(size, index, 3, 2)               \
++    X(size, index, 2, 3)
++
++#define QPEL_OTHER_10(X, size, index) \
++    X(size, index, 0, 0)            \
++    X(size, index, 1, 0)            \
++    X(size, index, 2, 0)            \
++    X(size, index, 3, 0)            \
++    X(size, index, 0, 1)            \
++    X(size, index, 1, 1)            \
++    X(size, index, 3, 1)            \
++    X(size, index, 0, 2)            \
++    X(size, index, 0, 3)            \
++    X(size, index, 1, 3)            \
++    X(size, index, 3, 3)
++
++#define QPEL_NEW_10(X)           \
++    QPEL_DIAGONAL_10(X, 16, 0)   \
++    QPEL_DIAGONAL_10(X,  8, 1)   \
++    QPEL_DIAGONAL_10(X,  4, 2)   \
++    QPEL_OTHER_10(X,     4, 2)   \
++    X(16, 0, 0, 0)              \
++    X( 8, 1, 0, 0)
++
++#define QPEL_WRAP_10(size, index, x, y)                                       \
++    static void put_qpel##size##_##x##y##_neon_10(uint8_t *dst,                \
++                                                  const uint8_t *src,         \
++                                                  ptrdiff_t stride)           \
++    {                                                                        \
++        qpel_mc_10(dst, src, stride, size, x, y, 0);                           \
++    }                                                                        \
++    static void avg_qpel##size##_##x##y##_neon_10(uint8_t *dst,                \
++                                                  const uint8_t *src,         \
++                                                  ptrdiff_t stride)           \
++    {                                                                        \
++        qpel_mc_10(dst, src, stride, size, x, y, 1);                           \
++    }
++QPEL_NEW_10(QPEL_WRAP_10)
++#undef QPEL_WRAP_10
++
++static av_cold void h264qpel_init_missing_neon_10(H264QpelContext *c)
++{
++#define QPEL_ASSIGN_10(size, index, x, y) \
++    c->put_h264_qpel_pixels_tab[index][4 * y + x] = put_qpel##size##_##x##y##_neon_10; \
++    c->avg_h264_qpel_pixels_tab[index][4 * y + x] = avg_qpel##size##_##x##y##_neon_10;
++    QPEL_NEW_10(QPEL_ASSIGN_10)
++#undef QPEL_ASSIGN_10
++}
++
++#undef QPEL_NEW_10
++#undef QPEL_OTHER_10
++#undef QPEL_DIAGONAL_10
+--- a/libavcodec/h264_mb.c
++++ b/libavcodec/h264_mb.c
+@@ -319,6 +319,37 @@
+               mx & 7, ((unsigned)my << (chroma_idc == 2 /* yuv422 */)) & 7);
+ }
+ 
++#if ARCH_AARCH64 && HAVE_NEON
++static av_always_inline int mc_bipred_integer_422_10(
++    const H264Context *h, H264SliceContext *sl, int n, int x, int y,
++    uint8_t *dest_y, uint8_t *dest_cb, uint8_t *dest_cr)
++{
++    const uint8_t *src[2][3];
++
++    for (int list = 0; list < 2; list++) {
++        const int mx = sl->mv_cache[list][scan8[n]][0] + 8 * x;
++        const int my = sl->mv_cache[list][scan8[n]][1] + 8 * y;
++        /* Integer positions on both luma and horizontally subsampled chroma. */
++        if ((mx & 7) || (my & 3) || mx < 0 || my < 0 ||
++            (mx >> 2) + 16 > 16 * h->mb_width ||
++            (my >> 2) + 16 > 16 * h->mb_height)
++            return 0;
++
++        const H264Ref *ref = &sl->ref_list[list][sl->ref_cache[list][scan8[n]]];
++        const ptrdiff_t luma = (mx >> 2) * 2 + (my >> 2) * (ptrdiff_t)sl->mb_linesize;
++        const ptrdiff_t chroma = (mx >> 3) * 2 + (my >> 2) * (ptrdiff_t)sl->mb_uvlinesize;
++        src[list][0] = ref->data[0] + luma;
++        src[list][1] = ref->data[1] + chroma;
++        src[list][2] = ref->data[2] + chroma;
++    }
++
++    uint8_t *const dest[3] = { dest_y, dest_cb, dest_cr };
++    h->h264dsp.bipred_16x16_422_10(dest, src[0], src[1],
++                                    sl->mb_linesize, sl->mb_uvlinesize);
++    return 1;
++}
++#endif
++
+ static av_always_inline void mc_part_std(const H264Context *h, H264SliceContext *sl,
+                                          int n, int square,
+                                          int height, int delta,
+@@ -348,6 +379,14 @@
+     }
+     x_offset += 8 * sl->mb_x;
+     y_offset += 8 * (sl->mb_y >> MB_FIELD(sl));
++
++#if ARCH_AARCH64 && HAVE_NEON
++    if (chroma_idc == 2 && pixel_shift && square && height == 16 && list0 && list1 &&
++        !MB_FIELD(sl) && !FIELD_PICTURE(h) && !(CONFIG_GRAY && (h->flags & AV_CODEC_FLAG_GRAY)) &&
++        h->h264dsp.bipred_16x16_422_10 &&
++        mc_bipred_integer_422_10(h, sl, n, x_offset, y_offset, dest_y, dest_cb, dest_cr))
++        return;
++#endif
+ 
+     if (list0) {
+         H264Ref *ref = &sl->ref_list[0][sl->ref_cache[0][scan8[n]]];
+--- a/libavcodec/h264dsp.c
++++ b/libavcodec/h264dsp.c
+@@ -66,6 +66,8 @@
+ av_cold void ff_h264dsp_init(H264DSPContext *c, const int bit_depth,
+                              const int chroma_format_idc)
+ {
++    c->bipred_16x16_422_10 = NULL;
++
+ #undef FUNC
+ #define FUNC(a, depth) a ## _ ## depth ## _c
+ 
+--- a/libavcodec/h264dsp.h
++++ b/libavcodec/h264dsp.h
+@@ -43,6 +43,10 @@
+     /* weighted MC */
+     h264_weight_func     weight_pixels_tab[4];
+     h264_biweight_func biweight_pixels_tab[4];
++
++    void (*bipred_16x16_422_10)(uint8_t *const dst[3], const uint8_t *const src0[3],
++                                const uint8_t *const src1[3], ptrdiff_t stride,
++                                ptrdiff_t chroma_stride);
+ 
+     /* loop filter */
+     void (*v_loop_filter_luma)(uint8_t *pix /*align 16*/, ptrdiff_t stride,
+--- a/tests/checkasm/h264dsp.c
++++ b/tests/checkasm/h264dsp.c
+@@ -325,6 +325,69 @@
+     }
+ }
+ 
++static void check_idct_chroma422(void)
++{
++    enum { STRIDE = 32, PLANE_SIZE = 16 * STRIDE };
++    LOCAL_ALIGNED_16(uint8_t, dst0, [2 * PLANE_SIZE]);
++    LOCAL_ALIGNED_16(uint8_t, dst1, [2 * PLANE_SIZE]);
++    LOCAL_ALIGNED_16(int16_t, coef0, [48 * 16 * 2]);
++    LOCAL_ALIGNED_16(int16_t, coef1, [48 * 16 * 2]);
++    uint8_t *planes0[] = { dst0, dst0 + PLANE_SIZE };
++    uint8_t *planes1[] = { dst1, dst1 + PLANE_SIZE };
++    declare_func_emms(AV_CPU_FLAG_MMX, void, uint8_t **dst, const int *block_offset,
++                      int16_t *block, int stride, const uint8_t nnzc[15 * 8]);
++
++    for (int bit_depth = 8; bit_depth <= 10; bit_depth += 2) {
++        H264DSPContext h;
++        int block_offset[48] = { 0 };
++
++        ff_h264dsp_init(&h, bit_depth, 2);
++        if (check_func(h.idct_add8, "idct_add8_422_%dbpp", bit_depth)) {
++            for (int trial = 0; trial < 16; trial++) {
++                uint8_t nnzc[15 * 8] = { 0 };
++
++                for (int i = 0; i < 2 * PLANE_SIZE; i += 2)
++                    AV_WN16A(dst0 + i, rnd() & (bit_depth == 8 ? 0xffff : 0x03ff));
++                memcpy(dst1, dst0, 2 * PLANE_SIZE);
++                memset(coef0, 0, 48 * 16 * SIZEOF_COEF);
++
++                for (int plane = 0; plane < 2; plane++) {
++                    for (int i = 0; i < 8; i++) {
++                        const int base = 16 * (plane + 1);
++                        const int index = base + i + (i >= 4 ? 4 : 0);
++                        int16_t *block = coef0 + 16 * (base + i) * SIZEOF_PIXEL;
++                        const int type = (trial + i + plane) % 3;
++
++                        block_offset[index] = (i / 2) * 4 * STRIDE + (i % 2) * 4 * SIZEOF_PIXEL;
++                        if (type == 2) {
++                            nnzc[scan8[index]] = 1 + (rnd() % 16);
++                            for (int j = 0; j < 16; j++) {
++                                const int value = (rnd() % 4096) - 2048;
++                                if (bit_depth == 8)
++                                    block[j] = value;
++                                else
++                                    ((int32_t *)block)[j] = value * 8;
++                            }
++                        } else if (type == 1) {
++                            const int dc = (rnd() % 16384) - 8192;
++                            if (bit_depth == 8)
++                                block[0] = dc;
++                            else
++                                ((int32_t *)block)[0] = dc;
++                        }
++                    }
++                }
++                memcpy(coef1, coef0, 48 * 16 * SIZEOF_COEF);
++                call_ref(planes0, block_offset, coef0, STRIDE, nnzc);
++                call_new(planes1, block_offset, coef1, STRIDE, nnzc);
++                if (memcmp(dst0, dst1, 2 * PLANE_SIZE) ||
++                    memcmp(coef0, coef1, 48 * 16 * SIZEOF_COEF))
++                    fail();
++            }
++        }
++    }
++}
++
+ static void check_idct_dequant(void)
+ {
+     static const int depths[5] = { 8, 9, 10, 12, 14 };
+@@ -504,6 +567,7 @@
+ {
+     check_idct();
+     check_idct_multiple();
++    check_idct_chroma422();
+     check_idct_dequant();
+     report("idct");
+ 
+--- a/tests/checkasm/h264chroma.c
++++ b/tests/checkasm/h264chroma.c
+@@ -58,8 +58,9 @@
+ #define CHECK_CHROMA_MC(name)                                                                             \
+             do {                                                                                          \
+                 if (check_func(h.name## _pixels_tab[size], #name "_mc%d_%d", 1 << (3-size), bit_depth)) { \
+-                    for (int x = 0; x < 2; x++) {                                                         \
+-                        for (int y = 0; y < 2; y++) {                                                     \
++                    const int phases = bit_depth == 10 ? 8 : 2;                                           \
++                    for (int x = 0; x < phases; x++) {                                                    \
++                        for (int y = 0; y < phases; y++) {                                                \
+                             memcpy(dst0, src, 16 * 18 * SIZEOF_PIXEL);                                    \
+                             memcpy(dst1, src, 16 * 18 * SIZEOF_PIXEL);                                    \
+                             call_ref(dst0, src, 16 * SIZEOF_PIXEL, block_size, x, y);                     \
+@@ -68,7 +69,8 @@
+                                 fprintf(stderr, #name "_%d: x:%i, y:%i\n", bit_depth, x, y);              \
+                                 fail();                                                                   \
+                             }                                                                             \
+-                            bench_new(dst1, src, 16 * SIZEOF_PIXEL, block_size, x, y);                    \
++                            if (x < 2 && y < 2)                                                          \
++                                bench_new(dst1, src, 16 * SIZEOF_PIXEL, block_size, x, y);                \
+                         }                                                                                 \
+                     }                                                                                     \
+                 }                                                                                         \
