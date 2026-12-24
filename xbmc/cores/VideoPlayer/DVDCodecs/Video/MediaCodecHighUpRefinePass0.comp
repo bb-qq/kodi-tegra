@@ -1,0 +1,182 @@
+#version 450
+precision mediump float;
+precision highp int;
+
+// Extra High (24p) 2-Pass UpRefine — Pass 0 (Y-only, R8_UNORM output = 8.3 MB, 1/4 bandwidth vs RGBA8!)
+// - Zero sUV shared memory, zero packHalf2x16, zero RGB reconstruction (100% lossless vs RGBA8 Pass 0)
+// - 32x16 WG -> 28x12 output (2-px halo), SMEM = 2.1 KB
+// - 5-pt cross + stride-2 wide Structure Tensor -> 6-tap ±2.95px diagonal Tangent AA + AR-clamped ramp shaping
+layout(local_size_x = 32, local_size_y = 16) in;
+
+layout(binding = 0) uniform mediump sampler2D srcRgb;
+layout(binding = 1, r8) uniform writeonly highp image2D dstY;
+
+layout(push_constant) uniform HighUpRefPush {
+    int width;
+    int height;
+    float sharpStrength; // default 1.5
+    float pad;
+} pc;
+
+shared mediump float sY[16][33];
+
+mediump float sampleTile(int lx, int ly, mediump vec2 off) {
+    mediump vec2 q = vec2(float(lx), float(ly)) + off;
+    int x0 = int(floor(q.x));
+    int y0 = int(floor(q.y));
+    mediump vec2 f = q - vec2(float(x0), float(y0));
+    return mix(mix(sY[y0][x0], sY[y0][x0 + 1], f.x),
+               mix(sY[y0 + 1][x0], sY[y0 + 1][x0 + 1], f.x), f.y);
+}
+
+mediump float sampleTileExt(int lx, int ly, ivec2 p, ivec2 maxP, mediump vec2 off) {
+    mediump vec2 q = vec2(float(lx), float(ly)) + off;
+    if (q.x >= 0.0 && q.x <= 30.0 && q.y >= 0.0 && q.y <= 14.0) {
+        int x0 = int(floor(q.x));
+        int y0 = int(floor(q.y));
+        mediump vec2 f = q - vec2(float(x0), float(y0));
+        return mix(mix(sY[y0][x0], sY[y0][x0 + 1], f.x),
+                   mix(sY[y0 + 1][x0], sY[y0 + 1][x0 + 1], f.x), f.y);
+    }
+    ivec2 fp = clamp(p + ivec2(round(off)), ivec2(0), maxP);
+    return dot(texelFetch(srcRgb, fp, 0).rgb, vec3(0.2126, 0.7152, 0.0722));
+}
+
+void main() {
+    int baseX = int(gl_WorkGroupID.x) * 28;
+    int baseY = int(gl_WorkGroupID.y) * 12;
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    ivec2 maxP = ivec2(pc.width - 1, pc.height - 1);
+
+    ivec2 sp = clamp(ivec2(baseX + lx - 2, baseY + ly - 2), ivec2(0), maxP);
+    mediump vec3 cRgb = texelFetch(srcRgb, sp, 0).rgb;
+    mediump float cY = dot(cRgb, vec3(0.2126, 0.7152, 0.0722));
+    sY[ly][lx] = cY;
+    barrier();
+
+    if (lx < 2 || lx > 29 || ly < 2 || ly > 13)
+        return;
+    ivec2 p = ivec2(baseX + lx - 2, baseY + ly - 2);
+    if (p.x >= pc.width || p.y >= pc.height)
+        return;
+
+    mediump float tl = sY[ly - 1][lx - 1];
+    mediump float t  = sY[ly - 1][lx];
+    mediump float tr = sY[ly - 1][lx + 1];
+    mediump float l  = sY[ly][lx - 1];
+    mediump float r  = sY[ly][lx + 1];
+    mediump float bl = sY[ly + 1][lx - 1];
+    mediump float b  = sY[ly + 1][lx];
+    mediump float br = sY[ly + 1][lx + 1];
+
+    mediump float minY = min(cY, min(min(min(t, b), min(l, r)), min(min(tl, tr), min(bl, br))));
+    mediump float maxY = max(cY, max(max(max(t, b), max(l, r)), max(max(tl, tr), max(bl, br))));
+    mediump float range = maxY - minY;
+    mediump float yCur = cY;
+
+    if (pc.sharpStrength > 0.0 && range > 0.022) {
+        mediump float gx0 = (tr + 2.0 * r + br) - (tl + 2.0 * l + bl);
+        mediump float gy0 = (bl + 2.0 * b + br) - (tl + 2.0 * t + tr);
+        mediump float Jxx = 4.0 * gx0 * gx0;
+        mediump float Jxy = 4.0 * gx0 * gy0;
+        mediump float Jyy = 4.0 * gy0 * gy0;
+
+        {
+            mediump float l2t = sY[ly - 1][lx - 2], l2c = sY[ly][lx - 2], l2b = sY[ly + 1][lx - 2];
+            mediump float gx = (t + 2.0 * cY + b) - (l2t + 2.0 * l2c + l2b);
+            mediump float gy = (l2b + 2.0 * bl + b) - (l2t + 2.0 * tl + t);
+            Jxx += 2.0 * gx * gx; Jxy += 2.0 * gx * gy; Jyy += 2.0 * gy * gy;
+        }
+        {
+            mediump float r2t = sY[ly - 1][lx + 2], r2c = sY[ly][lx + 2], r2b = sY[ly + 1][lx + 2];
+            mediump float gx = (r2t + 2.0 * r2c + r2b) - (t + 2.0 * cY + b);
+            mediump float gy = (b + 2.0 * br + r2b) - (t + 2.0 * tr + r2t);
+            Jxx += 2.0 * gx * gx; Jxy += 2.0 * gx * gy; Jyy += 2.0 * gy * gy;
+        }
+        {
+            mediump float t2l = sY[ly - 2][lx - 1], t2c = sY[ly - 2][lx], t2r = sY[ly - 2][lx + 1];
+            mediump float gx = (t2r + 2.0 * tr + r) - (t2l + 2.0 * tl + l);
+            mediump float gy = (l + 2.0 * cY + r) - (t2l + 2.0 * t2c + t2r);
+            Jxx += 2.0 * gx * gx; Jxy += 2.0 * gx * gy; Jyy += 2.0 * gy * gy;
+        }
+        {
+            mediump float b2l = sY[ly + 2][lx - 1], b2c = sY[ly + 2][lx], b2r = sY[ly + 2][lx + 1];
+            mediump float gx = (r + 2.0 * br + b2r) - (l + 2.0 * bl + b2l);
+            mediump float gy = (b2l + 2.0 * b2c + b2r) - (l + 2.0 * cY + r);
+            Jxx += 2.0 * gx * gx; Jxy += 2.0 * gx * gy; Jyy += 2.0 * gy * gy;
+        }
+        Jxx *= (1.0 / 12.0);
+        Jxy *= (1.0 / 12.0);
+        Jyy *= (1.0 / 12.0);
+
+        mediump float wgx = (sY[ly - 2][lx + 2] + 2.0 * sY[ly][lx + 2] + sY[ly + 2][lx + 2])
+                          - (sY[ly - 2][lx - 2] + 2.0 * sY[ly][lx - 2] + sY[ly + 2][lx - 2]);
+        mediump float wgy = (sY[ly + 2][lx - 2] + 2.0 * sY[ly + 2][lx] + sY[ly + 2][lx + 2])
+                          - (sY[ly - 2][lx - 2] + 2.0 * sY[ly - 2][lx] + sY[ly - 2][lx + 2]);
+        Jxx = Jxx * 0.65 + (wgx * wgx) * 0.35;
+        Jxy = Jxy * 0.65 + (wgx * wgy) * 0.35;
+        Jyy = Jyy * 0.65 + (wgy * wgy) * 0.35;
+
+        mediump float trace = Jxx + Jyy;
+        if (trace > 1e-5) {
+            mediump float diff = Jxx - Jyy;
+            mediump float disc = sqrt(diff * diff + 4.0 * Jxy * Jxy);
+            mediump float lam1 = 0.5 * (trace + disc);
+            mediump float lam2 = max(0.5 * (trace - disc), 0.0);
+            mediump float coherence = (lam1 - lam2) / (lam1 + lam2 + 1e-6);
+            mediump float edgeMag = sqrt(lam1) * 0.25;
+
+            mediump vec2 n = (abs(Jxy) > 1e-6) ? normalize(vec2(lam1 - Jyy, Jxy))
+                                               : ((Jxx >= Jyy) ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
+            mediump vec2 tang = vec2(-n.y, n.x);
+            mediump float diagFactor = clamp(2.2 * abs(n.x * n.y), 0.0, 1.0);
+
+            mediump float aaGate = clamp((edgeMag - 0.018) * 10.0, 0.0, 1.0) * coherence * coherence;
+            mediump float aaWeight = clamp(aaGate * (0.30 + 0.68 * diagFactor), 0.0, 0.94);
+            mediump float yAA = cY;
+            if (aaWeight > 0.004) {
+                mediump float t1p = sampleTile(lx, ly, tang);
+                mediump float t1m = sampleTile(lx, ly, -tang);
+                mediump float t2p = sampleTile(lx, ly, tang * 1.95);
+                mediump float t2m = sampleTile(lx, ly, -tang * 1.95);
+                mediump float s1 = max(1.0 - abs(t1p - t1m) * 6.5, 0.0);
+                mediump float s2 = max(1.0 - abs(t2p - t2m) * 6.5, 0.0);
+                mediump float sym2 = s2 * s2;
+                mediump float w1 = 0.85 * (s1 * s1);
+                mediump float w2 = 0.65 * sym2 * (0.35 + 0.65 * diagFactor);
+                mediump float accY = cY * 0.45 + 0.5 * (t1p + t1m) * w1 + 0.5 * (t2p + t2m) * w2;
+                mediump float accW = 0.45 + w1 + w2;
+                if (diagFactor > 0.15 && coherence > 0.45) {
+                    mediump float t3p = sampleTileExt(lx, ly, p, maxP, tang * 2.95);
+                    mediump float t3m = sampleTileExt(lx, ly, p, maxP, -tang * 2.95);
+                    mediump float s3 = max(1.0 - abs(t3p - t3m) * 6.5, 0.0);
+                    mediump float w3 = 0.50 * (s3 * s3) * sym2 * diagFactor;
+                    accY += 0.5 * (t3p + t3m) * w3;
+                    accW += w3;
+                }
+                yAA = mix(cY, accY / accW, aaWeight);
+            }
+
+            mediump float sharpGate = clamp((edgeMag - 0.020) * 10.0, 0.0, 1.0) * (0.45 + 0.55 * coherence);
+            if (sharpGate > 0.0) {
+                mediump float n1p = sampleTile(lx, ly, n * 0.85);
+                mediump float n1m = sampleTile(lx, ly, -n * 0.85);
+                mediump float n2p = sampleTile(lx, ly, n * 1.7);
+                mediump float n2m = sampleTile(lx, ly, -n * 1.7);
+                mediump float yPerpBlur = 0.36 * yAA + 0.22 * (n1p + n1m) + 0.10 * (n2p + n2m);
+                mediump float nMid = 0.5 * (min(n1p, n1m) + max(n1p, n1m));
+                mediump float rampSteep = (yAA - nMid) * (pc.sharpStrength * 0.28);
+                mediump float bloatDamp = 1.0 - clamp(range * 0.65, 0.0, 0.35);
+                mediump float ySharp = yAA + ((yAA - yPerpBlur) * (pc.sharpStrength * 0.45) + rampSteep) * sharpGate * bloatDamp;
+                yCur = clamp(ySharp, minY, maxY);
+            } else {
+                yCur = yAA;
+            }
+        }
+    }
+
+    highp float outY = clamp(float(yCur), 0.0, 1.0);
+    highp vec4 outVal = vec4(outY, 0.0, 0.0, 1.0);
+    imageStore(dstY, p, outVal);
+}

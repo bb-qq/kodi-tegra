@@ -1,0 +1,47 @@
+#version 450
+precision mediump float;
+precision highp int;
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) uniform mediump sampler2D in0;
+layout(binding = 1) uniform mediump sampler2D in1;
+layout(binding = 2) uniform mediump sampler2D inOrigY;
+layout(binding = 3, r16f) uniform writeonly highp image2D outY;
+layout(push_constant) uniform Push { int width; int height; float factor; float pad; } pc;
+shared mediump vec4 s0[16][17];
+shared mediump vec4 s1[16][17];
+void main() {
+    int baseX = int(gl_WorkGroupID.x) * 14;
+    int baseY = int(gl_WorkGroupID.y) * 14;
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    ivec2 maxP = ivec2(pc.width - 1, pc.height - 1);
+    ivec2 sp = clamp(ivec2(baseX + lx - 1, baseY + ly - 1), ivec2(0), maxP);
+    s0[ly][lx] = texelFetch(in0, sp, 0);
+    s1[ly][lx] = texelFetch(in1, sp, 0);
+    barrier();
+    if (lx < 1 || lx > 14 || ly < 1 || ly > 14) return;
+    ivec2 p = ivec2(baseX + lx - 1, baseY + ly - 1);
+    if (p.x >= pc.width || p.y >= pc.height) return;
+    mediump float res = -1.1325100e-04;
+    res += dot(s0[ly + (-1)][lx + (-1)], vec4(-3.4480903e-02, -1.5024240e-01, -1.0576770e-01, -2.9927379e-02));
+    res += dot(s1[ly + (-1)][lx + (-1)], vec4(1.6246319e-01, 9.4878115e-02, -5.0897341e-02, -5.4042373e-02));
+    res += dot(s0[ly + (-1)][lx + (0)], vec4(-7.3757094e-01, 5.7766813e-01, 2.6692507e-01, -2.4108236e-01));
+    res += dot(s1[ly + (-1)][lx + (0)], vec4(2.4159718e-01, -3.2949132e-01, 2.0363849e-01, 1.1462318e-01));
+    res += dot(s0[ly + (-1)][lx + (1)], vec4(7.2725028e-01, -3.3527908e-01, 2.5720206e-01, -3.4380916e-01));
+    res += dot(s1[ly + (-1)][lx + (1)], vec4(-1.0696480e-01, 1.1488823e-03, -1.0912916e-01, 3.5931846e-01));
+    res += dot(s0[ly + (0)][lx + (-1)], vec4(1.1541910e-01, 1.2166927e-01, 1.0475692e-01, 2.9535028e-01));
+    res += dot(s1[ly + (0)][lx + (-1)], vec4(-3.0535150e-01, -6.5339729e-03, 3.8154185e-02, 7.0640832e-02));
+    res += dot(s0[ly + (0)][lx + (0)], vec4(7.6409064e-02, -6.6735536e-01, -2.7803132e-01, -1.8310773e-01));
+    res += dot(s1[ly + (0)][lx + (0)], vec4(3.1864107e-01, 3.5818902e-01, 5.4082125e-01, 1.9719484e-01));
+    res += dot(s0[ly + (0)][lx + (1)], vec4(-7.1208030e-02, 4.9153438e-01, -6.3843215e-01, 1.4559367e-01));
+    res += dot(s1[ly + (0)][lx + (1)], vec4(1.8212284e-01, -3.8728017e-01, -7.0861334e-01, -3.2880700e-01));
+    res += dot(s0[ly + (1)][lx + (-1)], vec4(-2.9935826e-02, 3.1059105e-02, 1.0743031e-03, -1.9025227e-01));
+    res += dot(s1[ly + (1)][lx + (-1)], vec4(-1.4823025e-02, -1.2332242e-01, -3.8624153e-02, 6.9278456e-02));
+    res += dot(s0[ly + (1)][lx + (0)], vec4(3.8945813e-02, 7.1858466e-02, -3.7148349e-02, -1.6725059e-01));
+    res += dot(s1[ly + (1)][lx + (0)], vec4(-4.3969798e-01, -8.6125061e-03, -4.4975638e-02, -1.3143797e-01));
+    res += dot(s0[ly + (1)][lx + (1)], vec4(-5.8719408e-02, -1.2452462e-01, 4.4403678e-01, 7.2695112e-01));
+    res += dot(s1[ly + (1)][lx + (1)], vec4(2.4352774e-02, 2.2660756e-01, 1.4880677e-01, -2.1445608e-02));
+    mediump float orig = texelFetch(inOrigY, p, 0).r;
+    highp float outVal = clamp(orig + pc.factor * res, 0.0, 1.0);
+    imageStore(outY, p, vec4(outVal, 0.0, 0.0, 1.0));
+}

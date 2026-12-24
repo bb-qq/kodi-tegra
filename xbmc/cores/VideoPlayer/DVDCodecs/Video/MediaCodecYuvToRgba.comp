@@ -1,0 +1,86 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(set = 0, binding = 0) uniform sampler2D yPlane;
+layout(set = 0, binding = 1) uniform sampler2D uvPlane;
+layout(set = 0, binding = 2, rgb10_a2) writeonly uniform highp image2D rgbOutput;
+
+layout(push_constant) uniform PushConstants
+{
+  int srcW;
+  int srcH;
+  int uvW;
+  int uvH;
+  int dstW;
+  int dstH;
+  float yOffset;
+  float yScale;
+  float uvScale;
+  float rV;
+  float gU;
+  float gV;
+  float bU;
+  float arStrength;
+  float sharpStrength;
+  float ditherScale;
+} pc;
+
+float bayer4x4(ivec2 p)
+{
+  const float bayer[16] = float[16](
+     0.0,  8.0,  2.0, 10.0,
+    12.0,  4.0, 14.0,  6.0,
+     3.0, 11.0,  1.0,  9.0,
+    15.0,  7.0, 13.0,  5.0
+  );
+  return (bayer[(p.y & 3) * 4 + (p.x & 3)] + 0.5) / 16.0 - 0.5;
+}
+
+void main()
+{
+  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+  if (p.x >= pc.dstW || p.y >= pc.dstH)
+    return;
+
+  highp float yRaw = texelFetch(yPlane, p, 0).r;
+
+  highp float fx = (float(p.x) + 0.5) * (float(pc.uvW) / float(pc.srcW)) - 0.5;
+  int u0 = clamp(int(floor(fx)), 0, pc.uvW - 1);
+  int u1 = min(u0 + 1, pc.uvW - 1);
+  highp float wx = clamp(fx - float(u0), 0.0, 1.0);
+
+  highp vec2 uvRaw;
+  if (pc.uvH >= pc.srcH)
+  {
+    // 4:2:2 chroma: horizontal bilinear only (exact vertical alignment)
+    int vy = clamp(p.y, 0, pc.uvH - 1);
+    highp vec2 c0 = texelFetch(uvPlane, ivec2(u0, vy), 0).rg;
+    highp vec2 c1 = texelFetch(uvPlane, ivec2(u1, vy), 0).rg;
+    uvRaw = mix(c0, c1, wx);
+  }
+  else
+  {
+    // 4:2:0 chroma: 4-tap bilinear interpolation
+    highp float fy = (float(p.y) + 0.5) * (float(pc.uvH) / float(pc.srcH)) - 0.5;
+    int v0 = clamp(int(floor(fy)), 0, pc.uvH - 1);
+    int v1 = min(v0 + 1, pc.uvH - 1);
+    highp float wy = clamp(fy - float(v0), 0.0, 1.0);
+    highp vec2 c00 = texelFetch(uvPlane, ivec2(u0, v0), 0).rg;
+    highp vec2 c10 = texelFetch(uvPlane, ivec2(u1, v0), 0).rg;
+    highp vec2 c01 = texelFetch(uvPlane, ivec2(u0, v1), 0).rg;
+    highp vec2 c11 = texelFetch(uvPlane, ivec2(u1, v1), 0).rg;
+    uvRaw = mix(mix(c00, c10, wx), mix(c01, c11, wx), wy);
+  }
+
+  highp float y = (yRaw - pc.yOffset) * pc.yScale;
+  highp float cb = (uvRaw.r - 0.5) * pc.uvScale;
+  highp float cr = (uvRaw.g - 0.5) * pc.uvScale;
+
+  highp vec3 rgb = vec3(
+      y + pc.rV * cr,
+      y + pc.gU * cb + pc.gV * cr,
+      y + pc.bU * cb);
+  rgb += vec3(bayer4x4(p) * pc.ditherScale);
+  highp vec4 outVal = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+  imageStore(rgbOutput, p, outVal);
+}

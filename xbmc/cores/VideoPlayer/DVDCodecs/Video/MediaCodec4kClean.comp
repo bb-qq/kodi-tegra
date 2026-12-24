@@ -1,0 +1,192 @@
+#version 450
+precision mediump float;
+precision highp int;
+
+// Native 4K (1:1) Light Deblock + Edge-Guided Mosquito Dering -> 10-bit RGB10A2
+// Designed for UHD BD (HDR10 PQ / SDR) and BS 4K (HLG / SDR) at up to 60p (< 8 ms on Shield TV):
+// - 32x16 WG -> 28x12 output (2-px halo), SMEM = 2.1 KB (sY only)
+// - Ultra-light 8x8 block-boundary deblock (film-grain safe: smooth-side gate)
+// - Light 5x5 bilateral mosquito dering (only in halo zone near strong edges; skips flat/grain & edge cores)
+// - Clean 2x 4:2:0 bilinear chroma upsample + highp BT.2020/BT.709/BT.601 YUV->RGB + 10-bit Bayer dither
+layout(local_size_x = 32, local_size_y = 16) in;
+
+layout(binding = 0) uniform mediump sampler2D srcY;
+layout(binding = 1) uniform mediump sampler2D srcUV;
+layout(binding = 2, rgb10_a2) uniform writeonly highp image2D dstRgb;
+
+layout(push_constant) uniform PushConstants {
+    int srcW;
+    int srcH;
+    int uvW;
+    int uvH;
+    int dstW;
+    int dstH;
+    float yOffset;
+    float yScale;
+    float uvScale;
+    float rV;
+    float gU;
+    float gV;
+    float bU;
+    float arStrength;    // mosquito dering strength (0.45 HDR / 0.55 SDR)
+    float sharpStrength; // light 8x8 deblock strength (0.35 HDR / 0.45 SDR)
+    float ditherScale;   // 1.0 / 1023.0 for 10-bit
+} pc;
+
+shared mediump float sY[16][33];
+
+void main() {
+    int baseX = int(gl_WorkGroupID.x) * 28;
+    int baseY = int(gl_WorkGroupID.y) * 12;
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    ivec2 maxY = ivec2(pc.srcW - 1, pc.srcH - 1);
+
+    ivec2 sp = clamp(ivec2(baseX + lx - 2, baseY + ly - 2), ivec2(0), maxY);
+    sY[ly][lx] = texelFetch(srcY, sp, 0).r;
+    barrier();
+
+    if (lx < 2 || lx >= 30 || ly < 2 || ly >= 14) return;
+    ivec2 p = ivec2(baseX + lx - 2, baseY + ly - 2);
+    if (p.x >= pc.dstW || p.y >= pc.dstH) return;
+
+    mediump float c = sY[ly][lx];
+    mediump float l = sY[ly][lx - 1];
+    mediump float r = sY[ly][lx + 1];
+    mediump float t = sY[ly - 1][lx];
+    mediump float b = sY[ly + 1][lx];
+    mediump float yCur = c;
+
+    // 1. Ultra-light 8x8 boundary deblock (only on smooth-sided block steps; film-grain safe)
+    if (pc.sharpStrength > 0.0) {
+        int bx = p.x & 7;
+        if (bx == 0) {
+            mediump float stepH = c - l;
+            mediump float aStep = abs(stepH);
+            if (aStep > 0.0018 && aStep < 0.024) {
+                mediump float inner = abs(r - c) + abs(l - sY[ly][lx - 2]);
+                if (inner < aStep * 1.15) {
+                    mediump float w = (1.0 - aStep * 41.6667) * (1.0 - inner / (aStep * 1.15 + 1e-5));
+                    yCur -= stepH * (0.28 * pc.sharpStrength * w);
+                }
+            }
+        } else if (bx == 7) {
+            mediump float stepH = c - r;
+            mediump float aStep = abs(stepH);
+            if (aStep > 0.0018 && aStep < 0.024) {
+                mediump float inner = abs(c - l) + abs(sY[ly][lx + 2] - r);
+                if (inner < aStep * 1.15) {
+                    mediump float w = (1.0 - aStep * 41.6667) * (1.0 - inner / (aStep * 1.15 + 1e-5));
+                    yCur -= stepH * (0.28 * pc.sharpStrength * w);
+                }
+            }
+        }
+
+        int by = p.y & 7;
+        if (by == 0) {
+            mediump float stepV = c - t;
+            mediump float aStep = abs(stepV);
+            if (aStep > 0.0018 && aStep < 0.024) {
+                mediump float inner = abs(b - c) + abs(t - sY[ly - 2][lx]);
+                if (inner < aStep * 1.15) {
+                    mediump float w = (1.0 - aStep * 41.6667) * (1.0 - inner / (aStep * 1.15 + 1e-5));
+                    yCur -= stepV * (0.28 * pc.sharpStrength * w);
+                }
+            }
+        } else if (by == 7) {
+            mediump float stepV = c - b;
+            mediump float aStep = abs(stepV);
+            if (aStep > 0.0018 && aStep < 0.024) {
+                mediump float inner = abs(c - t) + abs(sY[ly + 2][lx] - b);
+                if (inner < aStep * 1.15) {
+                    mediump float w = (1.0 - aStep * 41.6667) * (1.0 - inner / (aStep * 1.15 + 1e-5));
+                    yCur -= stepV * (0.28 * pc.sharpStrength * w);
+                }
+            }
+        }
+    }
+
+    // 2. Light 5x5 edge-guided mosquito dering (halo zone near strong edges only)
+    if (pc.arStrength > 0.0) {
+        mediump float tl = sY[ly - 1][lx - 1];
+        mediump float tr = sY[ly - 1][lx + 1];
+        mediump float bl = sY[ly + 1][lx - 1];
+        mediump float br = sY[ly + 1][lx + 1];
+        mediump float min3 = min(min(min(c, l), min(r, t)), min(min(b, tl), min(min(tr, bl), br)));
+        mediump float max3 = max(max(max(c, l), max(r, t)), max(max(b, tl), max(max(tr, bl), br)));
+        mediump float range3 = max3 - min3;
+        mediump float gC = max(abs(r - l), abs(b - t));
+
+        // Skip flat/subtle-grain regions and protect crisp edge cores
+        if (range3 > 0.014 && gC < 0.080) {
+            mediump float min5 = min3;
+            mediump float max5 = max3;
+            mediump float acc = yCur;
+            mediump float wSum = 1.0;
+            // Narrow photometric bell (sigma ~ 0.026 -> inv2 = 1480.0)
+            for (int dy = -2; dy <= 2; ++dy) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    if (dx == 0 && dy == 0) continue;
+                    mediump float v = sY[ly + dy][lx + dx];
+                    min5 = min(min5, v);
+                    max5 = max(max5, v);
+                    mediump float d = v - yCur;
+                    mediump float r2 = d * d * 1480.0;
+                    if (r2 < 3.5) {
+                        mediump float wr = 1.0 / (1.0 + r2 + 0.5 * r2 * r2);
+                        mediump float ws = (abs(dx) + abs(dy) <= 2) ? 0.75 : 0.35;
+                        mediump float w = wr * ws;
+                        acc += v * w;
+                        wSum += w;
+                    }
+                }
+            }
+            mediump float range5 = max5 - min5;
+            if (range5 > 0.075) {
+                mediump float nearEdgeGate = clamp((range5 - 0.075) * 6.5, 0.0, 1.0);
+                mediump float notCoreGate = clamp((0.080 - gC) * 18.0, 0.0, 1.0);
+                mediump float blend = nearEdgeGate * notCoreGate * pc.arStrength;
+                mediump float yFilt = acc / wSum;
+                mediump float delta = clamp((yFilt - yCur) * blend, -0.024, 0.024);
+                yCur += delta;
+            }
+        }
+    }
+
+    // 3. Clean 2x 4:2:0 bilinear chroma upsample (MPEG2/HEVC left-aligned horiz, centered vert)
+    highp float ux = float(p.x) * 0.5;
+    highp float vy = (float(p.y) - 0.5) * 0.5;
+    int u0 = clamp(int(floor(ux)), 0, pc.uvW - 1);
+    int v0 = clamp(int(floor(vy)), 0, pc.uvH - 1);
+    int u1 = min(u0 + 1, pc.uvW - 1);
+    int v1 = min(v0 + 1, pc.uvH - 1);
+    highp float fu = clamp(ux - float(u0), 0.0, 1.0);
+    highp float fv = clamp(vy - float(v0), 0.0, 1.0);
+
+    highp vec2 uv00 = texelFetch(srcUV, ivec2(u0, v0), 0).rg;
+    highp vec2 uv10 = texelFetch(srcUV, ivec2(u1, v0), 0).rg;
+    highp vec2 uv01 = texelFetch(srcUV, ivec2(u0, v1), 0).rg;
+    highp vec2 uv11 = texelFetch(srcUV, ivec2(u1, v1), 0).rg;
+    highp vec2 uv = mix(mix(uv00, uv10, fu), mix(uv01, uv11, fu), fv);
+
+    // 4. High-precision YUV -> Full-range RGB (BT.2020 NCL / BT.709 / BT.601) + 10-bit Bayer dither
+    highp float yVal = float(yCur);
+    highp float yLin = (yVal - pc.yOffset) * pc.yScale;
+    highp float cb = (uv.x - 0.5) * pc.uvScale;
+    highp float cr = (uv.y - 0.5) * pc.uvScale;
+
+    highp vec3 rgb;
+    rgb.r = yLin + pc.rV * cr;
+    rgb.g = yLin + pc.gU * cb + pc.gV * cr;
+    rgb.b = yLin + pc.bU * cb;
+
+    // 4x4 Bayer dither at 10-bit precision
+    int bx4 = p.x & 3;
+    int by4 = p.y & 3;
+    int bayerIdx = ((bx4 & 1) << 3) | ((by4 & 1) << 2) | ((bx4 & 2) << 0) | ((by4 & 2) >> 1);
+    highp float dither = (float(bayerIdx) * (1.0 / 16.0) - 0.46875) * pc.ditherScale;
+    rgb = clamp(rgb + dither, 0.0, 1.0);
+
+    highp vec4 outVal = vec4(rgb, 1.0);
+    imageStore(dstRgb, p, outVal);
+}

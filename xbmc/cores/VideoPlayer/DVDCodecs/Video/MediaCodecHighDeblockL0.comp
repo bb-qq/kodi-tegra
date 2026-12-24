@@ -1,0 +1,33 @@
+#version 450
+precision mediump float;
+precision highp int;
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) uniform mediump sampler2D inY;
+layout(binding = 1, rgba16f) uniform writeonly mediump image2D out0;
+layout(push_constant) uniform Push { int width; int height; float factor; float pad; } pc;
+shared mediump float sY[16][17];
+void main() {
+    int baseX = int(gl_WorkGroupID.x) * 14;
+    int baseY = int(gl_WorkGroupID.y) * 14;
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    ivec2 maxP = ivec2(pc.width - 1, pc.height - 1);
+    ivec2 sp = clamp(ivec2(baseX + lx - 1, baseY + ly - 1), ivec2(0), maxP);
+    sY[ly][lx] = texelFetch(inY, sp, 0).r;
+    barrier();
+    if (lx < 1 || lx > 14 || ly < 1 || ly > 14) return;
+    ivec2 p = ivec2(baseX + lx - 1, baseY + ly - 1);
+    if (p.x >= pc.width || p.y >= pc.height) return;
+    mediump vec4 acc = vec4(-2.8731225e-02, -3.8566491e-01, -1.4168990e-01, 5.2690294e-02);
+    acc += sY[ly + (-1)][lx + (-1)] * vec4(1.3985200e+00, 6.7335320e-01, -5.5300772e-01, 1.6979878e+00);
+    acc += sY[ly + (-1)][lx + (0)] * vec4(-2.2050579e-01, -3.1398928e-01, -1.9145016e-01, -4.1631046e-01);
+    acc += sY[ly + (-1)][lx + (1)] * vec4(-7.4180350e-02, -1.8329598e-01, -1.6466860e-01, -2.3162790e-02);
+    acc += sY[ly + (0)][lx + (-1)] * vec4(-7.3624766e-01, -3.9875168e-01, 6.3731200e-01, -1.0728983e+00);
+    acc += sY[ly + (0)][lx + (0)] * vec4(-3.8949290e-01, 3.1827379e-02, -4.4353762e-01, -1.7563209e-01);
+    acc += sY[ly + (0)][lx + (1)] * vec4(3.4949955e-02, -4.1310817e-01, -7.4771398e-01, 2.7377078e-02);
+    acc += sY[ly + (1)][lx + (-1)] * vec4(-1.7692087e-02, 3.8747764e-01, 4.3201959e-01, -4.1589599e-02);
+    acc += sY[ly + (1)][lx + (0)] * vec4(1.0745539e-02, -7.6202196e-01, 2.1711990e-01, 8.4898382e-04);
+    acc += sY[ly + (1)][lx + (1)] * vec4(-9.7870957e-03, -2.0862103e-01, -3.9689103e-01, -5.5642626e-03);
+    acc = max(acc, vec4(0.0)) + 0.1 * min(acc, vec4(0.0));
+    imageStore(out0, p, acc);
+}

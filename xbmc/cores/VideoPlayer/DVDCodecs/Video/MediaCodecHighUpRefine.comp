@@ -1,0 +1,263 @@
+#version 450
+precision mediump float;
+precision highp int;
+
+layout(local_size_x = 32, local_size_y = 16) in;
+
+layout(binding = 0) uniform mediump sampler2D srcRgb;
+layout(binding = 1, rgb10_a2) uniform writeonly mediump image2D dstRgb;
+
+layout(push_constant) uniform HighUpRefPush {
+    int width;
+    int height;
+    float sharpStrength;  // default 1.5
+    float detailStrength; // default 1.0
+} pc;
+
+shared mediump float sY[16][33];
+shared uint sUV[16][33];
+
+// Bilinear sample from shared memory sY centered at (lx, ly) for offset in [-2, 2]^2.
+mediump float sampleTile(int lx, int ly, mediump vec2 off) {
+    mediump vec2 q = vec2(float(lx), float(ly)) + off;
+    int x0 = int(floor(q.x));
+    int y0 = int(floor(q.y));
+    mediump vec2 f = q - vec2(float(x0), float(y0));
+    mediump float s00 = sY[y0][x0];
+    mediump float s10 = sY[y0][x0 + 1];
+    mediump float s01 = sY[y0 + 1][x0];
+    mediump float s11 = sY[y0 + 1][x0 + 1];
+    return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
+}
+
+// Hybrid sample for rare ±2.95px diagonal taps: uses shared memory when in-bounds (~75% of
+// diagonal pixels) and falls back to 1 L1-cached texelFetch only on the 1px tile border (<0.5% of frame).
+mediump float sampleTileExt(int lx, int ly, ivec2 p, ivec2 maxP, mediump vec2 off) {
+    mediump vec2 q = vec2(float(lx), float(ly)) + off;
+    if (q.x >= 0.0 && q.x <= 30.0 && q.y >= 0.0 && q.y <= 14.0) {
+        int x0 = int(floor(q.x));
+        int y0 = int(floor(q.y));
+        mediump vec2 f = q - vec2(float(x0), float(y0));
+        return mix(mix(sY[y0][x0], sY[y0][x0 + 1], f.x),
+                   mix(sY[y0 + 1][x0], sY[y0 + 1][x0 + 1], f.x), f.y);
+    }
+    ivec2 fp = clamp(p + ivec2(round(off)), ivec2(0), maxP);
+    return dot(texelFetch(srcRgb, fp, 0).rgb, vec3(0.2126, 0.7152, 0.0722));
+}
+
+// Nearest-offset sample of (Y, Cb, Cr) from shared memory for Y-guided chroma snap.
+mediump vec3 sampleYuvTile(int lx, int ly, mediump vec2 off) {
+    int sx = clamp(lx + int(round(off.x)), 0, 31);
+    int sy = clamp(ly + int(round(off.y)), 0, 15);
+    mediump vec2 uv = unpackHalf2x16(sUV[sy][sx]);
+    return vec3(sY[sy][sx], uv.x, uv.y);
+}
+
+void main() {
+    // 32x16 workgroup -> 28x12 output (2-pixel halo, -22% WGs vs 26x10; hybrid ±2.95px diagonal AA)
+    int baseX = int(gl_WorkGroupID.x) * 28;
+    int baseY = int(gl_WorkGroupID.y) * 12;
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    ivec2 maxP = ivec2(pc.width - 1, pc.height - 1);
+
+    ivec2 sp = clamp(ivec2(baseX + lx - 2, baseY + ly - 2), ivec2(0), maxP);
+    mediump vec3 cRgb = texelFetch(srcRgb, sp, 0).rgb;
+    mediump float cY = dot(cRgb, vec3(0.2126, 0.7152, 0.0722));
+    // Store BT.709 (Cb, Cr) chroma differences (B-Y, R-Y) packed as half2 in shared memory (2.1 KB)
+    mediump vec2 cUV = vec2(cRgb.b - cY, cRgb.r - cY);
+    sY[ly][lx] = cY;
+    sUV[ly][lx] = packHalf2x16(cUV);
+    barrier();
+
+    if (lx < 2 || lx > 29 || ly < 2 || ly > 13) {
+        return;
+    }
+    ivec2 p = ivec2(baseX + lx - 2, baseY + ly - 2);
+    if (p.x >= pc.width || p.y >= pc.height) {
+        return;
+    }
+
+    mediump float tl = sY[ly - 1][lx - 1];
+    mediump float t  = sY[ly - 1][lx];
+    mediump float tr = sY[ly - 1][lx + 1];
+    mediump float l  = sY[ly][lx - 1];
+    mediump float r  = sY[ly][lx + 1];
+    mediump float bl = sY[ly + 1][lx - 1];
+    mediump float b  = sY[ly + 1][lx];
+    mediump float br = sY[ly + 1][lx + 1];
+
+    mediump float minY = min(cY, min(min(min(t, b), min(l, r)), min(min(tl, tr), min(bl, br))));
+    mediump float maxY = max(cY, max(max(max(t, b), max(l, r)), max(max(tl, tr), max(bl, br))));
+    mediump float range = maxY - minY;
+
+    mediump float yCur = cY;
+    mediump vec2 uvCur = cUV;
+
+    // Pass mode encoded in push constants (zero divergence, 100% backwards-compatible with 1-pass High):
+    //   1-pass High:       sharpStrength > 0, detailStrength >= 0
+    //   2-pass ExtraHigh0: sharpStrength > 0, detailStrength <  0  (Pass 0: AA + ramp shape, no chroma/detail)
+    //   2-pass ExtraHigh1: sharpStrength < 0, detailStrength >= 0  (Pass 1: refined AA + steepen + chroma + detail)
+    bool isPass0 = pc.detailStrength < 0.0;
+    bool isPass1 = pc.sharpStrength < 0.0;
+    mediump float sharpStr = abs(pc.sharpStrength);
+
+    // 1. Multi-Scale 5-Point Cross Structure Tensor + ±2.95px Diagonal AA + Ramp Steepening + SuperChromaRes
+    // Skip when range <= 0.022 (aaGate / sharpGate / chromaGate are all 0 on grain/flat areas)
+    if (sharpStr > 0.0 && range > 0.022) {
+        // Center (0,0) Sobel from registers already loaded (0 shared-mem reads!)
+        mediump float gx0 = (tr + 2.0 * r + br) - (tl + 2.0 * l + bl);
+        mediump float gy0 = (bl + 2.0 * b + br) - (tl + 2.0 * t + tr);
+        mediump float Jxx = 4.0 * gx0 * gx0;
+        mediump float Jxy = 4.0 * gx0 * gy0;
+        mediump float Jyy = 4.0 * gy0 * gy0;
+
+        // 4 cardinal Sobels (±1,0), (0,±1) with weight 2 each (16 LDS reads vs 54 for 9-point; diagonals covered by wide Sobel)
+        // Left (-1, 0)
+        {
+            mediump float l2t = sY[ly - 1][lx - 2], l2c = sY[ly][lx - 2], l2b = sY[ly + 1][lx - 2];
+            mediump float gx = (t + 2.0 * cY + b) - (l2t + 2.0 * l2c + l2b);
+            mediump float gy = (l2b + 2.0 * bl + b) - (l2t + 2.0 * tl + t);
+            Jxx += 2.0 * gx * gx; Jxy += 2.0 * gx * gy; Jyy += 2.0 * gy * gy;
+        }
+        // Right (+1, 0)
+        {
+            mediump float r2t = sY[ly - 1][lx + 2], r2c = sY[ly][lx + 2], r2b = sY[ly + 1][lx + 2];
+            mediump float gx = (r2t + 2.0 * r2c + r2b) - (t + 2.0 * cY + b);
+            mediump float gy = (b + 2.0 * br + r2b) - (t + 2.0 * tr + r2t);
+            Jxx += 2.0 * gx * gx; Jxy += 2.0 * gx * gy; Jyy += 2.0 * gy * gy;
+        }
+        // Top (0, -1)
+        {
+            mediump float t2l = sY[ly - 2][lx - 1], t2c = sY[ly - 2][lx], t2r = sY[ly - 2][lx + 1];
+            mediump float gx = (t2r + 2.0 * tr + r) - (t2l + 2.0 * tl + l);
+            mediump float gy = (l + 2.0 * cY + r) - (t2l + 2.0 * t2c + t2r);
+            Jxx += 2.0 * gx * gx; Jxy += 2.0 * gx * gy; Jyy += 2.0 * gy * gy;
+        }
+        // Bottom (0, +1)
+        {
+            mediump float b2l = sY[ly + 2][lx - 1], b2c = sY[ly + 2][lx], b2r = sY[ly + 2][lx + 1];
+            mediump float gx = (r + 2.0 * br + b2r) - (l + 2.0 * bl + b2l);
+            mediump float gy = (b2l + 2.0 * b2c + b2r) - (l + 2.0 * cY + r);
+            Jxx += 2.0 * gx * gx; Jxy += 2.0 * gx * gy; Jyy += 2.0 * gy * gy;
+        }
+        Jxx *= (1.0 / 12.0);
+        Jxy *= (1.0 / 12.0);
+        Jyy *= (1.0 / 12.0);
+
+        // Multi-scale stride-2 wide Sobel tensor (35%): covers diagonals and bridges 2x Jinc3 stair-steps
+        mediump float wgx = (sY[ly - 2][lx + 2] + 2.0 * sY[ly][lx + 2] + sY[ly + 2][lx + 2])
+                          - (sY[ly - 2][lx - 2] + 2.0 * sY[ly][lx - 2] + sY[ly + 2][lx - 2]);
+        mediump float wgy = (sY[ly + 2][lx - 2] + 2.0 * sY[ly + 2][lx] + sY[ly + 2][lx + 2])
+                          - (sY[ly - 2][lx - 2] + 2.0 * sY[ly - 2][lx] + sY[ly - 2][lx + 2]);
+        Jxx = Jxx * 0.65 + (wgx * wgx) * 0.35;
+        Jxy = Jxy * 0.65 + (wgx * wgy) * 0.35;
+        Jyy = Jyy * 0.65 + (wgy * wgy) * 0.35;
+
+        mediump float trace = Jxx + Jyy;
+        if (trace > 1e-5) {
+            mediump float diff = Jxx - Jyy;
+            mediump float disc = sqrt(diff * diff + 4.0 * Jxy * Jxy);
+            mediump float lam1 = 0.5 * (trace + disc);
+            mediump float lam2 = max(0.5 * (trace - disc), 0.0);
+            mediump float coherence = (lam1 - lam2) / (lam1 + lam2 + 1e-6);
+            mediump float edgeMag = sqrt(lam1) * 0.25;
+
+            mediump vec2 n = (abs(Jxy) > 1e-6) ? normalize(vec2(lam1 - Jyy, Jxy))
+                                               : ((Jxx >= Jyy) ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
+            mediump vec2 tang = vec2(-n.y, n.x);
+            mediump float diagFactor = clamp(2.2 * abs(n.x * n.y), 0.0, 1.0);
+
+            // Exact dead-branch skip on random grain / low-coherence textures (saves 4-6 bilinear fetches!)
+            mediump float aaGate = clamp((edgeMag - 0.018) * 10.0, 0.0, 1.0) * coherence * coherence;
+            mediump float aaWeight = isPass1
+                ? clamp(aaGate * (0.20 + 0.58 * diagFactor), 0.0, 0.82)
+                : (isPass0 ? clamp(aaGate * (0.30 + 0.68 * diagFactor), 0.0, 0.94)
+                           : clamp(aaGate * (0.28 + 0.67 * diagFactor), 0.0, 0.92));
+            mediump float yAA = cY;
+            if (aaWeight > 0.004) {
+                // 6-tap Directed Tangent AA (±1px, ±1.95px, and hybrid ±2.95px on coherent diagonals)
+                mediump float t1p = sampleTile(lx, ly, tang);
+                mediump float t1m = sampleTile(lx, ly, -tang);
+                mediump float t2p = sampleTile(lx, ly, tang * 1.95);
+                mediump float t2m = sampleTile(lx, ly, -tang * 1.95);
+                mediump float symScale = isPass1 ? 7.5 : 6.5;
+                mediump float s1 = max(1.0 - abs(t1p - t1m) * symScale, 0.0);
+                mediump float s2 = max(1.0 - abs(t2p - t2m) * symScale, 0.0);
+                mediump float sym2 = s2 * s2;
+                mediump float w1 = 0.85 * (s1 * s1);
+                mediump float w2 = 0.65 * sym2 * (0.35 + 0.65 * diagFactor);
+                mediump float accY = cY * 0.45 + 0.5 * (t1p + t1m) * w1 + 0.5 * (t2p + t2m) * w2;
+                mediump float accW = 0.45 + w1 + w2;
+                if (diagFactor > 0.15 && coherence > 0.45) {
+                    mediump float t3p = sampleTileExt(lx, ly, p, maxP, tang * 2.95);
+                    mediump float t3m = sampleTileExt(lx, ly, p, maxP, -tang * 2.95);
+                    mediump float s3 = max(1.0 - abs(t3p - t3m) * symScale, 0.0);
+                    mediump float w3 = 0.50 * (s3 * s3) * sym2 * diagFactor;
+                    accY += 0.5 * (t3p + t3m) * w3;
+                    accW += w3;
+                }
+                yAA = mix(cY, accY / accW, aaWeight);
+            }
+
+            // Crisp edge-perpendicular steepening + normal-directed ramp compression (skip when sharpGate == 0)
+            mediump float sharpGate = clamp((edgeMag - 0.020) * 10.0, 0.0, 1.0) * (0.45 + 0.55 * coherence);
+            if (sharpGate > 0.0) {
+                mediump float n1p = sampleTile(lx, ly, n * 0.85);
+                mediump float n1m = sampleTile(lx, ly, -n * 0.85);
+                mediump float n2p = sampleTile(lx, ly, n * 1.7);
+                mediump float n2m = sampleTile(lx, ly, -n * 1.7);
+                mediump float yPerpBlur = 0.36 * yAA + 0.22 * (n1p + n1m) + 0.10 * (n2p + n2m);
+                mediump float nMid = 0.5 * (min(n1p, n1m) + max(n1p, n1m));
+                mediump float perpGain = isPass0 ? 0.45 : (isPass1 ? 0.52 : 0.65);
+                mediump float rampGain = isPass0 ? 0.28 : (isPass1 ? 0.32 : 0.38);
+                mediump float rampSteep = (yAA - nMid) * (sharpStr * rampGain);
+                mediump float bloatDamp = 1.0 - clamp(range * 0.65, 0.0, 0.35);
+                mediump float ySharp = yAA + ((yAA - yPerpBlur) * (sharpStr * perpGain) + rampSteep) * sharpGate * bloatDamp;
+                yCur = clamp(ySharp, minY, maxY);
+            } else {
+                yCur = yAA;
+            }
+
+            // Y-guided Normal-Directed SuperChromaRes (skipped on Pass 0; runs on 1-pass High and Pass 1 ExtraHigh):
+            // Pulls 4:2:0 chroma bleed back onto the same-luminance side of strong luma edges.
+            if (!isPass0) {
+                mediump float chromaGate = clamp((edgeMag - 0.035) * 10.0, 0.0, 1.0) * coherence;
+                if (chromaGate > 0.0) {
+                    mediump vec3 p1 = sampleYuvTile(lx, ly, n * 1.2);
+                    mediump vec3 m1 = sampleYuvTile(lx, ly, -n * 1.2);
+                    mediump vec3 p2 = sampleYuvTile(lx, ly, n * 2.0);
+                    mediump vec3 m2 = sampleYuvTile(lx, ly, -n * 2.0);
+                    // Tight luma similarity weight (sigmaY = 0.045): rejects cross-edge chroma completely
+                    const mediump float invSigY2Log2 = 1.44269504 / (2.0 * 0.045 * 0.045);
+                    mediump float wp1 = exp2(-((p1.x - cY) * (p1.x - cY)) * invSigY2Log2);
+                    mediump float wm1 = exp2(-((m1.x - cY) * (m1.x - cY)) * invSigY2Log2);
+                    mediump float wp2 = exp2(-((p2.x - cY) * (p2.x - cY)) * invSigY2Log2) * 0.85;
+                    mediump float wm2 = exp2(-((m2.x - cY) * (m2.x - cY)) * invSigY2Log2) * 0.85;
+                    mediump float wSum = 0.35 + wp1 + wm1 + wp2 + wm2;
+                    mediump vec2 uvSnap = (cUV * 0.35 + p1.yz * wp1 + m1.yz * wm1 + p2.yz * wp2 + m2.yz * wm2) / wSum;
+                    uvCur = mix(cUV, uvSnap, chromaGate * 0.72);
+                }
+            }
+        }
+    }
+
+    // 2. Exact madVR DetailEnhancement formula (from DetailEnhancement.ps_3_0)
+    if (pc.detailStrength > 0.0) {
+        mediump float tDet = max(0.00425531901 - range * 0.0833333358, 0.0);
+        mediump float w = tDet * 235.0;
+        mediump float lo = mix(yCur, minY, w);
+        mediump float hi = mix(yCur, maxY, w);
+        mediump float mid = 0.5 * (lo + hi);
+        mediump float enhanced = yCur + (yCur - mid) * pc.detailStrength;
+        yCur = clamp(enhanced, lo - 8.0 * tDet, hi + 8.0 * tDet);
+    }
+
+    // Reconstruct BT.709 RGB from refined Y and snapped (Cb, Cr) = (B-Y, R-Y):
+    // G - Y = -(0.2126 * Cr + 0.0722 * Cb) / 0.7152 = -0.29726 * Cr - 0.10095 * Cb
+    mediump float outR = yCur + uvCur.y;
+    mediump float outB = yCur + uvCur.x;
+    mediump float outG = yCur - 0.29726 * uvCur.y - 0.10095 * uvCur.x;
+    mediump vec3 outRgb = clamp(vec3(outR, outG, outB), 0.0, 1.0);
+    imageStore(dstRgb, p, vec4(outRgb, 1.0));
+}

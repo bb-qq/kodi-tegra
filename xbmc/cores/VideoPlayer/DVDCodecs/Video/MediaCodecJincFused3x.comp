@@ -1,0 +1,334 @@
+#version 450
+precision mediump float;
+precision highp int;
+layout(local_size_x=24, local_size_y=8) in;
+layout(push_constant) uniform Push {
+    int srcW;
+    int srcH;
+    int uvW;
+    int uvH;
+    int dstW;
+    int dstH;
+    float yOffset;
+    float yScale;
+    float uvScale;
+    float rV;
+    float gU;
+    float gV;
+    float bU;
+    float arStrength;
+    float sharpStrength;
+    float ditherScale;
+} pc;
+layout(binding=0) uniform mediump sampler2D texY;
+layout(binding=1) uniform mediump sampler2D texUV;
+layout(binding=2, rgb10_a2) uniform writeonly mediump image2D dst;
+
+mediump float bayer4(ivec2 p) {
+    int x = p.x & 3;
+    int y = p.y & 3;
+    int b = (((x ^ y) & 1) << 3) | ((y & 1) << 2) | (((x ^ y) & 2)) | ((y & 2) >> 1);
+    return (float(b) + 0.5) * (1.0 / 16.0) - 0.5;
+}
+
+mediump vec4 yuvToRgb(mediump float y, mediump vec2 uv, mediump float d) {
+    mediump float yy = (y - pc.yOffset) * pc.yScale + d;
+    mediump vec2 cc = (uv - vec2(128.0 / 255.0)) * pc.uvScale;
+    mediump float r = yy + pc.rV * cc.y;
+    mediump float g = yy + pc.gU * cc.x + pc.gV * cc.y;
+    mediump float b = yy + pc.bU * cc.x;
+    return vec4(clamp(vec3(r, g, b), 0.0, 1.0), 1.0);
+}
+
+shared mediump float sy[14][16];
+shared uint suv_src[8][8];
+shared uint suv_h[8][24];
+
+void main() {
+    int lx = int(gl_LocalInvocationID.x), ly = int(gl_LocalInvocationID.y);
+    int tid = ly * 24 + lx;
+    ivec2 gy = ivec2(gl_WorkGroupID.xy) * 8 - 3;
+    ivec2 gu = ivec2(gl_WorkGroupID.xy) * 4 - 2;
+    ivec2 yMax = ivec2(pc.srcW - 1, pc.srcH - 1);
+    ivec2 uvMax = ivec2(pc.uvW - 1, pc.uvH - 1);
+
+    // Load 14x14 Y tile (196 texels across 192 threads)
+    {
+        int sy_y = tid / 14;
+        int sy_x = tid - sy_y * 14;
+        sy[sy_y][sy_x] = texelFetch(texY, clamp(gy + ivec2(sy_x, sy_y), ivec2(0), yMax), 0).r;
+    }
+    if (tid < 4) {
+        int idx = 192 + tid;
+        int sy_y = idx / 14;
+        int sy_x = idx - sy_y * 14;
+        sy[sy_y][sy_x] = texelFetch(texY, clamp(gy + ivec2(sy_x, sy_y), ivec2(0), yMax), 0).r;
+    }
+    // Load 8x8 UV tile (64 texels)
+    if (tid < 64) {
+        int uv_y = tid >> 3;
+        int uv_x = tid & 7;
+        suv_src[uv_y][uv_x] = packHalf2x16(texelFetch(texUV, clamp(gu + ivec2(uv_x, uv_y), ivec2(0), uvMax), 0).rg);
+    }
+    barrier();
+
+    // Horizontal 6x Catmull-Rom UV: 8 rows x 24 cols = 192 threads (1 entry/thread)
+    {
+        int ux = lx / 6;
+        int urx = lx - ux * 6;
+        bool mirrorX = urx >= 3;
+        int phase = mirrorX ? (5 - urx) : urx;
+        int x0 = mirrorX ? (ux + 4) : (ux + 0);
+        int x1 = mirrorX ? (ux + 3) : (ux + 1);
+        int x2 = mirrorX ? (ux + 2) : (ux + 2);
+        int x3 = mirrorX ? (ux + 1) : (ux + 3);
+        mediump vec2 s0 = unpackHalf2x16(suv_src[ly][x0]);
+        mediump vec2 s1 = unpackHalf2x16(suv_src[ly][x1]);
+        mediump vec2 s2 = unpackHalf2x16(suv_src[ly][x2]);
+        mediump vec2 s3 = unpackHalf2x16(suv_src[ly][x3]);
+        mediump vec4 hw = (phase == 0)
+            ? vec4(-5.06365741e-02, 4.47048611e-01, 6.74479167e-01, -7.08912037e-02)
+            : ((phase == 1)
+                ? vec4(-2.34375000e-02, 2.26562500e-01, 8.67187500e-01, -7.03125000e-02)
+                : vec4(-3.18287037e-03, 5.46875000e-02, 9.83506944e-01, -3.50115741e-02));
+        mediump vec2 res = s0 * hw.x + s1 * hw.y + s2 * hw.z + s3 * hw.w;
+        res = clamp(res, min(s1, s2), max(s1, s2));
+        suv_h[ly][lx] = packHalf2x16(res);
+    }
+    barrier();
+
+    ivec2 p = ivec2(gl_WorkGroupID.xy) * 24 + ivec2(lx, ly * 3);
+    if (p.x >= pc.dstW || p.y >= pc.dstH) return;
+
+    int qx = lx / 3;
+    int rx = lx - qx * 3;
+    int qy = ly;
+
+    mediump vec2 y02 = vec2(0.0);
+    mediump float y1 = 0.0;
+    if (rx == 1) {
+        y1 += sy[qy + 1][qx + 1] * 1.82669710e-03;
+        y02 += vec2(sy[qy + 0][qx + 2], sy[qy + 6][qx + 2]) * 1.49072120e-03;
+        y1 += sy[qy + 1][qx + 2] * 1.50504845e-03;
+        y02 += vec2(sy[qy + 0][qx + 3], sy[qy + 6][qx + 3]) * 4.92570259e-03;
+        y1 += sy[qy + 1][qx + 3] * -1.84772617e-02;
+        y02 += vec2(sy[qy + 0][qx + 4], sy[qy + 6][qx + 4]) * 1.49072120e-03;
+        y1 += sy[qy + 1][qx + 4] * 1.50504845e-03;
+        y1 += sy[qy + 1][qx + 5] * 1.82669710e-03;
+        y02 += vec2(sy[qy + 1][qx + 1], sy[qy + 5][qx + 1]) * 6.03469741e-03;
+        y1 += sy[qy + 2][qx + 1] * 1.50504845e-03;
+        y02 += vec2(sy[qy + 1][qx + 2], sy[qy + 5][qx + 2]) * -2.50078023e-02;
+        y1 += sy[qy + 2][qx + 2] * -5.30940243e-02;
+        y02 += vec2(sy[qy + 1][qx + 3], sy[qy + 5][qx + 3]) * -5.57225922e-02;
+        y1 += sy[qy + 2][qx + 3] * 1.12452860e-01;
+        y02 += vec2(sy[qy + 1][qx + 4], sy[qy + 5][qx + 4]) * -2.50078023e-02;
+        y1 += sy[qy + 2][qx + 4] * -5.30940243e-02;
+        y02 += vec2(sy[qy + 1][qx + 5], sy[qy + 5][qx + 5]) * 6.03469741e-03;
+        y1 += sy[qy + 2][qx + 5] * 1.50504845e-03;
+        y02 += vec2(sy[qy + 2][qx + 1], sy[qy + 4][qx + 1]) * -7.53794150e-03;
+        y1 += sy[qy + 3][qx + 1] * -1.84772617e-02;
+        y02 += vec2(sy[qy + 2][qx + 2], sy[qy + 4][qx + 2]) * 2.18509948e-03;
+        y1 += sy[qy + 3][qx + 2] * 1.12452860e-01;
+        y02 += vec2(sy[qy + 2][qx + 3], sy[qy + 4][qx + 3]) * 3.98220364e-01;
+        y1 += sy[qy + 3][qx + 3] * 8.17126529e-01;
+        y02 += vec2(sy[qy + 2][qx + 4], sy[qy + 4][qx + 4]) * 2.18509948e-03;
+        y1 += sy[qy + 3][qx + 4] * 1.12452860e-01;
+        y02 += vec2(sy[qy + 2][qx + 5], sy[qy + 4][qx + 5]) * -7.53794150e-03;
+        y1 += sy[qy + 3][qx + 5] * -1.84772617e-02;
+        y02 += vec2(sy[qy + 3][qx + 1], sy[qy + 3][qx + 1]) * -1.54576870e-02;
+        y1 += sy[qy + 4][qx + 1] * 1.50504845e-03;
+        y02 += vec2(sy[qy + 3][qx + 2], sy[qy + 3][qx + 2]) * 7.73519550e-02;
+        y1 += sy[qy + 4][qx + 2] * -5.30940243e-02;
+        y02 += vec2(sy[qy + 3][qx + 3], sy[qy + 3][qx + 3]) * 6.91779189e-01;
+        y1 += sy[qy + 4][qx + 3] * 1.12452860e-01;
+        y02 += vec2(sy[qy + 3][qx + 4], sy[qy + 3][qx + 4]) * 7.73519550e-02;
+        y1 += sy[qy + 4][qx + 4] * -5.30940243e-02;
+        y02 += vec2(sy[qy + 3][qx + 5], sy[qy + 3][qx + 5]) * -1.54576870e-02;
+        y1 += sy[qy + 4][qx + 5] * 1.50504845e-03;
+        y02 += vec2(sy[qy + 4][qx + 1], sy[qy + 2][qx + 1]) * 6.85601570e-03;
+        y1 += sy[qy + 5][qx + 1] * 1.82669710e-03;
+        y02 += vec2(sy[qy + 4][qx + 2], sy[qy + 2][qx + 2]) * -5.57225922e-02;
+        y1 += sy[qy + 5][qx + 2] * 1.50504845e-03;
+        y02 += vec2(sy[qy + 4][qx + 3], sy[qy + 2][qx + 3]) * -3.88332223e-02;
+        y1 += sy[qy + 5][qx + 3] * -1.84772617e-02;
+        y02 += vec2(sy[qy + 4][qx + 4], sy[qy + 2][qx + 4]) * -5.57225922e-02;
+        y1 += sy[qy + 5][qx + 4] * 1.50504845e-03;
+        y02 += vec2(sy[qy + 4][qx + 5], sy[qy + 2][qx + 5]) * 6.85601570e-03;
+        y1 += sy[qy + 5][qx + 5] * 1.82669710e-03;
+        y02 += vec2(sy[qy + 5][qx + 2], sy[qy + 1][qx + 2]) * 6.88706719e-03;
+        y02 += vec2(sy[qy + 5][qx + 3], sy[qy + 1][qx + 3]) * 5.47149277e-03;
+        y02 += vec2(sy[qy + 5][qx + 4], sy[qy + 1][qx + 4]) * 6.88706719e-03;
+    } else {
+        bool mir = (rx == 2);
+        { int cx = qx + (mir ? 5 : 1);
+          y1 += sy[qy + 1][cx] * 6.03469741e-03;
+        }
+        { int cx = qx + (mir ? 4 : 2);
+          y02 += vec2(sy[qy + 0][cx], sy[qy + 6][cx]) * 3.32441124e-03;
+          y1 += sy[qy + 1][cx] * -7.53794150e-03;
+        }
+        { int cx = qx + (mir ? 3 : 3);
+          y02 += vec2(sy[qy + 0][cx], sy[qy + 6][cx]) * 4.54447242e-03;
+          y1 += sy[qy + 1][cx] * -1.54576870e-02;
+        }
+        { int cx = qx + (mir ? 2 : 4);
+          y1 += sy[qy + 1][cx] * 6.85601570e-03;
+        }
+        { int cx = qx + (mir ? 6 : 0);
+          y1 += sy[qy + 2][cx] * 1.49072120e-03;
+        }
+        { int cx = qx + (mir ? 5 : 1);
+          y02 += vec2(sy[qy + 1][cx], sy[qy + 5][cx]) * 6.08726241e-03;
+          y1 += sy[qy + 2][cx] * -2.50078023e-02;
+        }
+        { int cx = qx + (mir ? 4 : 2);
+          y02 += vec2(sy[qy + 1][cx], sy[qy + 5][cx]) * -4.32593464e-02;
+          y1 += sy[qy + 2][cx] * 2.18509948e-03;
+        }
+        { int cx = qx + (mir ? 3 : 3);
+          y02 += vec2(sy[qy + 1][cx], sy[qy + 5][cx]) * -5.33458446e-02;
+          y1 += sy[qy + 2][cx] * 7.73519550e-02;
+        }
+        { int cx = qx + (mir ? 2 : 4);
+          y02 += vec2(sy[qy + 1][cx], sy[qy + 5][cx]) * -5.41096190e-03;
+          y1 += sy[qy + 2][cx] * -5.57225922e-02;
+        }
+        { int cx = qx + (mir ? 1 : 5);
+          y02 += vec2(sy[qy + 1][cx], sy[qy + 5][cx]) * 1.20432949e-03;
+          y1 += sy[qy + 2][cx] * 6.88706719e-03;
+        }
+        { int cx = qx + (mir ? 6 : 0);
+          y02 += vec2(sy[qy + 2][cx], sy[qy + 4][cx]) * 3.32441124e-03;
+          y1 += sy[qy + 3][cx] * 4.92570259e-03;
+        }
+        { int cx = qx + (mir ? 5 : 1);
+          y02 += vec2(sy[qy + 2][cx], sy[qy + 4][cx]) * -4.32593464e-02;
+          y1 += sy[qy + 3][cx] * -5.57225922e-02;
+        }
+        { int cx = qx + (mir ? 4 : 2);
+          y02 += vec2(sy[qy + 2][cx], sy[qy + 4][cx]) * 1.54938329e-01;
+          y1 += sy[qy + 3][cx] * 3.98220364e-01;
+        }
+        { int cx = qx + (mir ? 3 : 3);
+          y02 += vec2(sy[qy + 2][cx], sy[qy + 4][cx]) * 3.25572601e-01;
+          y1 += sy[qy + 3][cx] * 6.91779189e-01;
+        }
+        { int cx = qx + (mir ? 2 : 4);
+          y02 += vec2(sy[qy + 2][cx], sy[qy + 4][cx]) * -5.97435611e-02;
+          y1 += sy[qy + 3][cx] * -3.88332223e-02;
+        }
+        { int cx = qx + (mir ? 1 : 5);
+          y02 += vec2(sy[qy + 2][cx], sy[qy + 4][cx]) * 7.14278918e-03;
+          y1 += sy[qy + 3][cx] * 5.47149277e-03;
+        }
+        { int cx = qx + (mir ? 6 : 0);
+          y02 += vec2(sy[qy + 3][cx], sy[qy + 3][cx]) * 4.54447242e-03;
+          y1 += sy[qy + 4][cx] * 1.49072120e-03;
+        }
+        { int cx = qx + (mir ? 5 : 1);
+          y02 += vec2(sy[qy + 3][cx], sy[qy + 3][cx]) * -5.33458446e-02;
+          y1 += sy[qy + 4][cx] * -2.50078023e-02;
+        }
+        { int cx = qx + (mir ? 4 : 2);
+          y02 += vec2(sy[qy + 3][cx], sy[qy + 3][cx]) * 3.25572601e-01;
+          y1 += sy[qy + 4][cx] * 2.18509948e-03;
+        }
+        { int cx = qx + (mir ? 3 : 3);
+          y02 += vec2(sy[qy + 3][cx], sy[qy + 3][cx]) * 5.84511825e-01;
+          y1 += sy[qy + 4][cx] * 7.73519550e-02;
+        }
+        { int cx = qx + (mir ? 2 : 4);
+          y02 += vec2(sy[qy + 3][cx], sy[qy + 3][cx]) * -4.73053943e-02;
+          y1 += sy[qy + 4][cx] * -5.57225922e-02;
+        }
+        { int cx = qx + (mir ? 1 : 5);
+          y02 += vec2(sy[qy + 3][cx], sy[qy + 3][cx]) * 6.08726241e-03;
+          y1 += sy[qy + 4][cx] * 6.88706719e-03;
+        }
+        { int cx = qx + (mir ? 5 : 1);
+          y02 += vec2(sy[qy + 4][cx], sy[qy + 2][cx]) * -5.41096190e-03;
+          y1 += sy[qy + 5][cx] * 6.03469741e-03;
+        }
+        { int cx = qx + (mir ? 4 : 2);
+          y02 += vec2(sy[qy + 4][cx], sy[qy + 2][cx]) * -5.97435611e-02;
+          y1 += sy[qy + 5][cx] * -7.53794150e-03;
+        }
+        { int cx = qx + (mir ? 3 : 3);
+          y02 += vec2(sy[qy + 4][cx], sy[qy + 2][cx]) * -4.73053943e-02;
+          y1 += sy[qy + 5][cx] * -1.54576870e-02;
+        }
+        { int cx = qx + (mir ? 2 : 4);
+          y02 += vec2(sy[qy + 4][cx], sy[qy + 2][cx]) * -3.22478764e-02;
+          y1 += sy[qy + 5][cx] * 6.85601570e-03;
+        }
+        { int cx = qx + (mir ? 1 : 5);
+          y02 += vec2(sy[qy + 4][cx], sy[qy + 2][cx]) * 4.54447242e-03;
+        }
+        { int cx = qx + (mir ? 5 : 1);
+          y02 += vec2(sy[qy + 5][cx], sy[qy + 1][cx]) * 1.20432949e-03;
+        }
+        { int cx = qx + (mir ? 4 : 2);
+          y02 += vec2(sy[qy + 5][cx], sy[qy + 1][cx]) * 7.14278918e-03;
+        }
+        { int cx = qx + (mir ? 3 : 3);
+          y02 += vec2(sy[qy + 5][cx], sy[qy + 1][cx]) * 6.08726241e-03;
+        }
+        { int cx = qx + (mir ? 2 : 4);
+          y02 += vec2(sy[qy + 5][cx], sy[qy + 1][cx]) * 4.54447242e-03;
+        }
+    }
+    mediump float y0 = y02.x, y2 = y02.y;
+    // Y-only Contrast-Adaptive Soft-AR + optional contrast-adaptive sharp
+    int ax0 = qx + ((rx == 2) ? 3 : 2);
+    int ax1 = qx + ((rx == 0) ? 3 : 4);
+    mediump float n00 = sy[qy + 2][ax0], n01 = sy[qy + 2][ax1];
+    mediump float n10 = sy[qy + 3][ax0], n11 = sy[qy + 3][ax1];
+    mediump float n20 = sy[qy + 4][ax0], n21 = sy[qy + 4][ax1];
+    mediump float lo0 = min(min(n00, n01), min(n10, n11));
+    mediump float hi0 = max(max(n00, n01), max(n10, n11));
+    mediump float lo2 = min(min(n10, n11), min(n20, n21));
+    mediump float hi2 = max(max(n10, n11), max(n20, n21));
+    mediump float avg0 = 0.25 * (n00 + n01 + n10 + n11);
+    mediump float avg2 = 0.25 * (n10 + n11 + n20 + n21);
+    if (rx == 1) {
+        mediump float nc0 = sy[qy + 2][qx + 3];
+        mediump float nc1 = sy[qy + 3][qx + 3];
+        mediump float nc2 = sy[qy + 4][qx + 3];
+        lo0 = min(lo0, min(nc0, nc1)); hi0 = max(hi0, max(nc0, nc1));
+        lo2 = min(lo2, min(nc1, nc2)); hi2 = max(hi2, max(nc1, nc2));
+        avg0 = (n00 + nc0 + n01 + n10 + nc1 + n11) * (1.0 / 6.0);
+        avg2 = (n10 + nc1 + n11 + n20 + nc2 + n21) * (1.0 / 6.0);
+    }
+    mediump float lo1 = min(lo0, lo2), hi1 = max(hi0, hi2);
+    mediump float avg1 = 0.5 * (avg0 + avg2);
+    {
+        mediump float r0 = hi0 - lo0, r1 = hi1 - lo1, r2 = hi2 - lo2;
+        mediump float g0 = clamp(r0 * 8.0, 0.0, 1.0) * (1.0 - clamp(r0 * 1.5, 0.0, 0.7)) * pc.sharpStrength;
+        mediump float g1 = clamp(r1 * 8.0, 0.0, 1.0) * (1.0 - clamp(r1 * 1.5, 0.0, 0.7)) * pc.sharpStrength;
+        mediump float g2 = clamp(r2 * 8.0, 0.0, 1.0) * (1.0 - clamp(r2 * 1.5, 0.0, 0.7)) * pc.sharpStrength;
+        y0 += (y0 - avg0) * g0;
+        y1 += (y1 - avg1) * g1;
+        y2 += (y2 - avg2) * g2;
+    }
+    y0 = mix(y0, clamp(y0, lo0, hi0), clamp((hi0 - lo0) * 6.0, 0.0, 1.0) * pc.arStrength);
+    y1 = mix(y1, clamp(y1, lo1, hi1), clamp((hi1 - lo1) * 6.0, 0.0, 1.0) * pc.arStrength);
+    y2 = mix(y2, clamp(y2, lo2, hi2), clamp((hi2 - lo2) * 6.0, 0.0, 1.0) * pc.arStrength);
+    // Vertical 6x Catmull-Rom UV + monotonic 1-D AR
+    int vBase = (ly >> 1) + (ly & 1);
+    bool mirrorY = (ly & 1) != 0;
+    mediump vec2 r0 = unpackHalf2x16(suv_h[vBase + (mirrorY ? 3 : 0)][lx]);
+    mediump vec2 r1 = unpackHalf2x16(suv_h[vBase + (mirrorY ? 2 : 1)][lx]);
+    mediump vec2 r2 = unpackHalf2x16(suv_h[vBase + (mirrorY ? 1 : 2)][lx]);
+    mediump vec2 r3 = unpackHalf2x16(suv_h[vBase + (mirrorY ? 0 : 3)][lx]);
+    mediump vec2 vLo = min(r1, r2), vHi = max(r1, r2);
+    mediump vec2 vA = clamp(r0 * -5.06365741e-02 + r1 * 4.47048611e-01 + r2 * 6.74479167e-01 + r3 * -7.08912037e-02, vLo, vHi);
+    mediump vec2 vB = clamp(r0 * -2.34375000e-02 + r1 * 2.26562500e-01 + r2 * 8.67187500e-01 + r3 * -7.03125000e-02, vLo, vHi);
+    mediump vec2 vC = clamp(r0 * -3.18287037e-03 + r1 * 5.46875000e-02 + r2 * 9.83506944e-01 + r3 * -3.50115741e-02, vLo, vHi);
+    mediump vec2 uv0 = mirrorY ? vC : vA;
+    mediump vec2 uv1 = vB;
+    mediump vec2 uv2 = mirrorY ? vA : vC;
+
+    if (p.y + 0 < pc.dstH) { mediump float d = bayer4(p + ivec2(0, 0)) * pc.ditherScale; imageStore(dst, p + ivec2(0, 0), yuvToRgb(y0, uv0, d)); }
+    if (p.y + 1 < pc.dstH) { mediump float d = bayer4(p + ivec2(0, 1)) * pc.ditherScale; imageStore(dst, p + ivec2(0, 1), yuvToRgb(y1, uv1, d)); }
+    if (p.y + 2 < pc.dstH) { mediump float d = bayer4(p + ivec2(0, 2)) * pc.ditherScale; imageStore(dst, p + ivec2(0, 2), yuvToRgb(y2, uv2, d)); }
+}

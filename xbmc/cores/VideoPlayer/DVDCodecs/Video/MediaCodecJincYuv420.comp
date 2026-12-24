@@ -1,0 +1,352 @@
+#version 450
+precision mediump float;
+precision highp int;
+layout(local_size_x=32,local_size_y=8) in;
+layout(binding=0) uniform mediump sampler2D texY;
+layout(binding=1) uniform mediump sampler2D texUV;
+layout(binding=2,r8) uniform writeonly mediump image2D dstY;
+layout(binding=3,r8) uniform writeonly mediump image2D dstU;
+layout(binding=4,r8) uniform writeonly mediump image2D dstV;
+vec4 rgb(float y, vec2 uv) {
+    vec3 v=(vec3(y,uv)-vec3(16./255.,128./255.,128./255.))*vec3(255./219.,255./224.,255./224.);
+    return vec4(v.x+1.5748*v.z,v.x-.187324*v.y-.468124*v.z,v.x+1.8556*v.y,1.);
+}
+// Raw input tile, 32-bit SoA; one bank per lane in the cooperative load.
+shared uint sy[11][32];
+shared uint suv[14][32];
+void main(){
+    int lane=int(gl_LocalInvocationID.x), warp=int(gl_LocalInvocationID.y);
+    ivec2 gy=ivec2(gl_WorkGroupID.xy)*16-3;
+    ivec2 gu=ivec2(gl_WorkGroupID.xy)*8-3;
+    if(lane<22){
+        mediump float a=texelFetch(texY,clamp(gy+ivec2(lane,warp*2),ivec2(0),ivec2(1919,1079)),0).r;
+        mediump float b=texelFetch(texY,clamp(gy+ivec2(lane,warp*2+1),ivec2(0),ivec2(1919,1079)),0).r;
+        sy[warp][lane]=packHalf2x16(vec2(a,b));
+    }
+    if(warp<3&&lane<22){
+        mediump float a=texelFetch(texY,clamp(gy+ivec2(lane,(warp+8)*2),ivec2(0),ivec2(1919,1079)),0).r;
+        mediump float b=texelFetch(texY,clamp(gy+ivec2(lane,(warp+8)*2+1),ivec2(0),ivec2(1919,1079)),0).r;
+        sy[(warp+8)][lane]=packHalf2x16(vec2(a,b));
+    }
+    if(lane<14){
+        mediump vec2 uv=texelFetch(texUV,clamp(gu+ivec2(lane,warp),ivec2(0),ivec2(959,539)),0).rg;
+        suv[warp][lane]=packHalf2x16(uv);
+    }
+    if(warp<6&&lane<14){
+        mediump vec2 uv=texelFetch(texUV,clamp(gu+ivec2(lane,(warp+8)),ivec2(0),ivec2(959,539)),0).rg;
+        suv[(warp+8)][lane]=packHalf2x16(uv);
+    }
+    barrier();
+    ivec2 p=ivec2(gl_WorkGroupID.xy)*32+ivec2(lane,warp*4);
+    if(p.y>=2160) return;
+    int kx=lane/2, ky=warp*2;
+    mediump vec2 ya=vec2(0.),yb=vec2(0.);
+    mediump vec2 uv0=vec2(0.),uv1=vec2(0.),uv2=vec2(0.),uv3=vec2(0.);
+    {
+        int cx=kx+(((lane&1)==0)?2:4);
+        mediump vec2 a=unpackHalf2x16(sy[warp+0][cx]);
+        mediump vec2 b=unpackHalf2x16(sy[warp+3][cx]);
+        ya+=a*1.4533622913e-03; yb+=b*1.4533622913e-03;
+    }
+    {
+        int cx=kx+(((lane&1)==0)?3:3);
+        mediump vec2 a=unpackHalf2x16(sy[warp+0][cx]);
+        mediump vec2 b=unpackHalf2x16(sy[warp+3][cx]);
+        ya+=a*3.0663132579e-03; yb+=b*3.0663132579e-03;
+    }
+    {
+        int cx=kx+(((lane&1)==0)?1:5);
+        mediump vec2 a=unpackHalf2x16(((sy[warp+0][cx]>>16)|(sy[warp+1][cx]<<16)));
+        mediump vec2 b=unpackHalf2x16(((sy[warp+2][cx]>>16)|(sy[warp+3][cx]<<16)));
+        ya+=a*7.2793368338e-03; yb+=b*7.2793368338e-03;
+    }
+    {
+        int cx=kx+(((lane&1)==0)?2:4);
+        mediump vec2 a=unpackHalf2x16(((sy[warp+0][cx]>>16)|(sy[warp+1][cx]<<16)));
+        mediump vec2 b=unpackHalf2x16(((sy[warp+2][cx]>>16)|(sy[warp+3][cx]<<16)));
+        ya+=a*-2.9902214756e-02; yb+=b*-2.9902214756e-02;
+    }
+    {
+        int cx=kx+(((lane&1)==0)?3:3);
+        mediump vec2 a=unpackHalf2x16(((sy[warp+0][cx]>>16)|(sy[warp+1][cx]<<16)));
+        mediump vec2 b=unpackHalf2x16(((sy[warp+2][cx]>>16)|(sy[warp+3][cx]<<16)));
+        ya+=a*-4.6227414468e-02; yb+=b*-4.6227414468e-02;
+    }
+    {
+        int cx=kx+(((lane&1)==0)?4:2);
+        mediump vec2 a=unpackHalf2x16(((sy[warp+0][cx]>>16)|(sy[warp+1][cx]<<16)));
+        mediump vec2 b=unpackHalf2x16(((sy[warp+2][cx]>>16)|(sy[warp+3][cx]<<16)));
+        ya+=a*-4.0655430015e-03; yb+=b*-4.0655430015e-03;
+    }
+    {
+        int cx=kx+(((lane&1)==0)?5:1);
+        mediump vec2 a=unpackHalf2x16(((sy[warp+0][cx]>>16)|(sy[warp+1][cx]<<16)));
+        mediump vec2 b=unpackHalf2x16(((sy[warp+2][cx]>>16)|(sy[warp+3][cx]<<16)));
+        ya+=a*1.4533622913e-03; yb+=b*1.4533622913e-03;
+    }
+    {
+        int cx=kx+(((lane&1)==0)?0:6);
+        mediump vec2 a=unpackHalf2x16(sy[warp+1][cx]);
+        mediump vec2 b=unpackHalf2x16(sy[warp+2][cx]);
+        ya+=a*1.4533622913e-03; yb+=b*1.4533622913e-03;
+    }
+    {
+        int cx=kx+(((lane&1)==0)?1:5);
+        mediump vec2 a=unpackHalf2x16(sy[warp+1][cx]);
+        mediump vec2 b=unpackHalf2x16(sy[warp+2][cx]);
+        ya+=a*-2.9902214756e-02; yb+=b*-2.9902214756e-02;
+    }
+    {
+        int cx=kx+(((lane&1)==0)?2:4);
+        mediump vec2 a=unpackHalf2x16(sy[warp+1][cx]);
+        mediump vec2 b=unpackHalf2x16(sy[warp+2][cx]);
+        ya+=a*7.3653023233e-02; yb+=b*7.3653023233e-02;
+    }
+    {
+        int cx=kx+(((lane&1)==0)?3:3);
+        mediump vec2 a=unpackHalf2x16(sy[warp+1][cx]);
+        mediump vec2 b=unpackHalf2x16(sy[warp+2][cx]);
+        ya+=a*2.8289126824e-01; yb+=b*2.8289126824e-01;
+    }
+    {
+        int cx=kx+(((lane&1)==0)?4:2);
+        mediump vec2 a=unpackHalf2x16(sy[warp+1][cx]);
+        mediump vec2 b=unpackHalf2x16(sy[warp+2][cx]);
+        ya+=a*-5.7657824547e-02; yb+=b*-5.7657824547e-02;
+    }
+    {
+        int cx=kx+(((lane&1)==0)?5:1);
+        mediump vec2 a=unpackHalf2x16(sy[warp+1][cx]);
+        mediump vec2 b=unpackHalf2x16(sy[warp+2][cx]);
+        ya+=a*6.3744550351e-03; yb+=b*6.3744550351e-03;
+    }
+    {
+        int cx=kx+(((lane&1)==0)?0:6);
+        mediump vec2 a=unpackHalf2x16(((sy[warp+1][cx]>>16)|(sy[warp+2][cx]<<16)));
+        mediump vec2 b=unpackHalf2x16(((sy[warp+1][cx]>>16)|(sy[warp+2][cx]<<16)));
+        ya+=a*3.0663132579e-03; yb+=b*3.0663132579e-03;
+    }
+    {
+        int cx=kx+(((lane&1)==0)?1:5);
+        mediump vec2 a=unpackHalf2x16(((sy[warp+1][cx]>>16)|(sy[warp+2][cx]<<16)));
+        mediump vec2 b=unpackHalf2x16(((sy[warp+1][cx]>>16)|(sy[warp+2][cx]<<16)));
+        ya+=a*-4.6227414468e-02; yb+=b*-4.6227414468e-02;
+    }
+    {
+        int cx=kx+(((lane&1)==0)?2:4);
+        mediump vec2 a=unpackHalf2x16(((sy[warp+1][cx]>>16)|(sy[warp+2][cx]<<16)));
+        mediump vec2 b=unpackHalf2x16(((sy[warp+1][cx]>>16)|(sy[warp+2][cx]<<16)));
+        ya+=a*2.8289126824e-01; yb+=b*2.8289126824e-01;
+    }
+    {
+        int cx=kx+(((lane&1)==0)?3:3);
+        mediump vec2 a=unpackHalf2x16(((sy[warp+1][cx]>>16)|(sy[warp+2][cx]<<16)));
+        mediump vec2 b=unpackHalf2x16(((sy[warp+1][cx]>>16)|(sy[warp+2][cx]<<16)));
+        ya+=a*6.7943919931e-01; yb+=b*6.7943919931e-01;
+    }
+    {
+        int cx=kx+(((lane&1)==0)?4:2);
+        mediump vec2 a=unpackHalf2x16(((sy[warp+1][cx]>>16)|(sy[warp+2][cx]<<16)));
+        mediump vec2 b=unpackHalf2x16(((sy[warp+1][cx]>>16)|(sy[warp+2][cx]<<16)));
+        ya+=a*-2.3859889837e-02; yb+=b*-2.3859889837e-02;
+    }
+    {
+        int cx=kx+(((lane&1)==0)?5:1);
+        mediump vec2 a=unpackHalf2x16(((sy[warp+1][cx]>>16)|(sy[warp+2][cx]<<16)));
+        mediump vec2 b=unpackHalf2x16(((sy[warp+1][cx]>>16)|(sy[warp+2][cx]<<16)));
+        ya+=a*2.8920031302e-03; yb+=b*2.8920031302e-03;
+    }
+    {
+        int cx=kx+(((lane&1)==0)?1:5);
+        mediump vec2 a=unpackHalf2x16(sy[warp+2][cx]);
+        mediump vec2 b=unpackHalf2x16(sy[warp+1][cx]);
+        ya+=a*-4.0655430015e-03; yb+=b*-4.0655430015e-03;
+    }
+    {
+        int cx=kx+(((lane&1)==0)?2:4);
+        mediump vec2 a=unpackHalf2x16(sy[warp+2][cx]);
+        mediump vec2 b=unpackHalf2x16(sy[warp+1][cx]);
+        ya+=a*-5.7657824547e-02; yb+=b*-5.7657824547e-02;
+    }
+    {
+        int cx=kx+(((lane&1)==0)?3:3);
+        mediump vec2 a=unpackHalf2x16(sy[warp+2][cx]);
+        mediump vec2 b=unpackHalf2x16(sy[warp+1][cx]);
+        ya+=a*-2.3859889837e-02; yb+=b*-2.3859889837e-02;
+    }
+    {
+        int cx=kx+(((lane&1)==0)?4:2);
+        mediump vec2 a=unpackHalf2x16(sy[warp+2][cx]);
+        mediump vec2 b=unpackHalf2x16(sy[warp+1][cx]);
+        ya+=a*-4.6227414468e-02; yb+=b*-4.6227414468e-02;
+    }
+    {
+        int cx=kx+(((lane&1)==0)?5:1);
+        mediump vec2 a=unpackHalf2x16(sy[warp+2][cx]);
+        mediump vec2 b=unpackHalf2x16(sy[warp+1][cx]);
+        ya+=a*6.5100499048e-03; yb+=b*6.5100499048e-03;
+    }
+    {
+        int cx=kx+(((lane&1)==0)?1:5);
+        mediump vec2 a=unpackHalf2x16(((sy[warp+2][cx]>>16)|(sy[warp+3][cx]<<16)));
+        mediump vec2 b=unpackHalf2x16(((sy[warp+0][cx]>>16)|(sy[warp+1][cx]<<16)));
+        ya+=a*1.4533622913e-03; yb+=b*1.4533622913e-03;
+    }
+    {
+        int cx=kx+(((lane&1)==0)?2:4);
+        mediump vec2 a=unpackHalf2x16(((sy[warp+2][cx]>>16)|(sy[warp+3][cx]<<16)));
+        mediump vec2 b=unpackHalf2x16(((sy[warp+0][cx]>>16)|(sy[warp+1][cx]<<16)));
+        ya+=a*6.3744550351e-03; yb+=b*6.3744550351e-03;
+    }
+    {
+        int cx=kx+(((lane&1)==0)?3:3);
+        mediump vec2 a=unpackHalf2x16(((sy[warp+2][cx]>>16)|(sy[warp+3][cx]<<16)));
+        mediump vec2 b=unpackHalf2x16(((sy[warp+0][cx]>>16)|(sy[warp+1][cx]<<16)));
+        ya+=a*2.8920031302e-03; yb+=b*2.8920031302e-03;
+    }
+    {
+        int cx=kx+(((lane&1)==0)?4:2);
+        mediump vec2 a=unpackHalf2x16(((sy[warp+2][cx]>>16)|(sy[warp+3][cx]<<16)));
+        mediump vec2 b=unpackHalf2x16(((sy[warp+0][cx]>>16)|(sy[warp+1][cx]<<16)));
+        ya+=a*6.5100499048e-03; yb+=b*6.5100499048e-03;
+    }
+    if(p.y+0<2160) imageStore(dstY,p+ivec2(0,0),vec4(ya.x));
+    if(p.y+1<2160) imageStore(dstY,p+ivec2(0,1),vec4(yb.x));
+    if(p.y+2<2160) imageStore(dstY,p+ivec2(0,2),vec4(ya.y));
+    if(p.y+3<2160) imageStore(dstY,p+ivec2(0,3),vec4(yb.y));
+    if((lane&1)==0) {
+        int ux=lane/2, cx=(ux+1)/2;
+        mediump vec2 uvA=vec2(0.),uvB=vec2(0.);
+        { mediump vec2 a=unpackHalf2x16(suv[warp+0][cx+1]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+1][cx+1]);
+          uvA+=a*((ux&1)==0?0.0000000000e+00:0.0000000000e+00);
+          uvB+=b*((ux&1)==0?1.4533622913e-03:6.5100499048e-03); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+0][cx+2]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+1][cx+2]);
+          uvA+=a*((ux&1)==0?1.4533622913e-03:3.0663132579e-03);
+          uvB+=b*((ux&1)==0?6.3744550351e-03:2.8920031302e-03); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+0][cx+3]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+1][cx+3]);
+          uvA+=a*((ux&1)==0?3.0663132579e-03:1.4533622913e-03);
+          uvB+=b*((ux&1)==0?2.8920031302e-03:6.3744550351e-03); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+0][cx+4]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+1][cx+4]);
+          uvA+=a*((ux&1)==0?0.0000000000e+00:0.0000000000e+00);
+          uvB+=b*((ux&1)==0?6.5100499048e-03:1.4533622913e-03); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+1][cx+0]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+2][cx+0]);
+          uvA+=a*((ux&1)==0?0.0000000000e+00:1.4533622913e-03);
+          uvB+=b*((ux&1)==0?0.0000000000e+00:6.5100499048e-03); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+1][cx+1]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+2][cx+1]);
+          uvA+=a*((ux&1)==0?7.2793368338e-03:-4.0655430015e-03);
+          uvB+=b*((ux&1)==0?-4.0655430015e-03:-4.6227414468e-02); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+1][cx+2]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+2][cx+2]);
+          uvA+=a*((ux&1)==0?-2.9902214756e-02:-4.6227414468e-02);
+          uvB+=b*((ux&1)==0?-5.7657824547e-02:-2.3859889837e-02); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+1][cx+3]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+2][cx+3]);
+          uvA+=a*((ux&1)==0?-4.6227414468e-02:-2.9902214756e-02);
+          uvB+=b*((ux&1)==0?-2.3859889837e-02:-5.7657824547e-02); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+1][cx+4]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+2][cx+4]);
+          uvA+=a*((ux&1)==0?-4.0655430015e-03:7.2793368338e-03);
+          uvB+=b*((ux&1)==0?-4.6227414468e-02:-4.0655430015e-03); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+1][cx+5]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+2][cx+5]);
+          uvA+=a*((ux&1)==0?1.4533622913e-03:0.0000000000e+00);
+          uvB+=b*((ux&1)==0?6.5100499048e-03:0.0000000000e+00); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+2][cx+0]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+3][cx+0]);
+          uvA+=a*((ux&1)==0?1.4533622913e-03:6.3744550351e-03);
+          uvB+=b*((ux&1)==0?3.0663132579e-03:2.8920031302e-03); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+2][cx+1]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+3][cx+1]);
+          uvA+=a*((ux&1)==0?-2.9902214756e-02:-5.7657824547e-02);
+          uvB+=b*((ux&1)==0?-4.6227414468e-02:-2.3859889837e-02); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+2][cx+2]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+3][cx+2]);
+          uvA+=a*((ux&1)==0?7.3653023233e-02:2.8289126824e-01);
+          uvB+=b*((ux&1)==0?2.8289126824e-01:6.7943919931e-01); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+2][cx+3]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+3][cx+3]);
+          uvA+=a*((ux&1)==0?2.8289126824e-01:7.3653023233e-02);
+          uvB+=b*((ux&1)==0?6.7943919931e-01:2.8289126824e-01); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+2][cx+4]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+3][cx+4]);
+          uvA+=a*((ux&1)==0?-5.7657824547e-02:-2.9902214756e-02);
+          uvB+=b*((ux&1)==0?-2.3859889837e-02:-4.6227414468e-02); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+2][cx+5]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+3][cx+5]);
+          uvA+=a*((ux&1)==0?6.3744550351e-03:1.4533622913e-03);
+          uvB+=b*((ux&1)==0?2.8920031302e-03:3.0663132579e-03); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+3][cx+0]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+4][cx+0]);
+          uvA+=a*((ux&1)==0?3.0663132579e-03:2.8920031302e-03);
+          uvB+=b*((ux&1)==0?1.4533622913e-03:6.3744550351e-03); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+3][cx+1]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+4][cx+1]);
+          uvA+=a*((ux&1)==0?-4.6227414468e-02:-2.3859889837e-02);
+          uvB+=b*((ux&1)==0?-2.9902214756e-02:-5.7657824547e-02); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+3][cx+2]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+4][cx+2]);
+          uvA+=a*((ux&1)==0?2.8289126824e-01:6.7943919931e-01);
+          uvB+=b*((ux&1)==0?7.3653023233e-02:2.8289126824e-01); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+3][cx+3]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+4][cx+3]);
+          uvA+=a*((ux&1)==0?6.7943919931e-01:2.8289126824e-01);
+          uvB+=b*((ux&1)==0?2.8289126824e-01:7.3653023233e-02); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+3][cx+4]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+4][cx+4]);
+          uvA+=a*((ux&1)==0?-2.3859889837e-02:-4.6227414468e-02);
+          uvB+=b*((ux&1)==0?-5.7657824547e-02:-2.9902214756e-02); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+3][cx+5]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+4][cx+5]);
+          uvA+=a*((ux&1)==0?2.8920031302e-03:3.0663132579e-03);
+          uvB+=b*((ux&1)==0?6.3744550351e-03:1.4533622913e-03); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+4][cx+0]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+5][cx+0]);
+          uvA+=a*((ux&1)==0?0.0000000000e+00:6.5100499048e-03);
+          uvB+=b*((ux&1)==0?0.0000000000e+00:1.4533622913e-03); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+4][cx+1]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+5][cx+1]);
+          uvA+=a*((ux&1)==0?-4.0655430015e-03:-4.6227414468e-02);
+          uvB+=b*((ux&1)==0?7.2793368338e-03:-4.0655430015e-03); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+4][cx+2]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+5][cx+2]);
+          uvA+=a*((ux&1)==0?-5.7657824547e-02:-2.3859889837e-02);
+          uvB+=b*((ux&1)==0?-2.9902214756e-02:-4.6227414468e-02); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+4][cx+3]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+5][cx+3]);
+          uvA+=a*((ux&1)==0?-2.3859889837e-02:-5.7657824547e-02);
+          uvB+=b*((ux&1)==0?-4.6227414468e-02:-2.9902214756e-02); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+4][cx+4]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+5][cx+4]);
+          uvA+=a*((ux&1)==0?-4.6227414468e-02:-4.0655430015e-03);
+          uvB+=b*((ux&1)==0?-4.0655430015e-03:7.2793368338e-03); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+4][cx+5]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+5][cx+5]);
+          uvA+=a*((ux&1)==0?6.5100499048e-03:0.0000000000e+00);
+          uvB+=b*((ux&1)==0?1.4533622913e-03:0.0000000000e+00); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+5][cx+1]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+6][cx+1]);
+          uvA+=a*((ux&1)==0?1.4533622913e-03:6.5100499048e-03);
+          uvB+=b*((ux&1)==0?0.0000000000e+00:0.0000000000e+00); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+5][cx+2]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+6][cx+2]);
+          uvA+=a*((ux&1)==0?6.3744550351e-03:2.8920031302e-03);
+          uvB+=b*((ux&1)==0?1.4533622913e-03:3.0663132579e-03); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+5][cx+3]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+6][cx+3]);
+          uvA+=a*((ux&1)==0?2.8920031302e-03:6.3744550351e-03);
+          uvB+=b*((ux&1)==0?3.0663132579e-03:1.4533622913e-03); }
+        { mediump vec2 a=unpackHalf2x16(suv[warp+5][cx+4]);
+          mediump vec2 b=unpackHalf2x16(suv[warp+6][cx+4]);
+          uvA+=a*((ux&1)==0?6.5100499048e-03:1.4533622913e-03);
+          uvB+=b*((ux&1)==0?0.0000000000e+00:0.0000000000e+00); }
+        ivec2 c=p/2;
+        if(p.y<2160) { imageStore(dstU,c,vec4(uvA.x)); imageStore(dstV,c,vec4(uvA.y)); }
+        if(p.y+2<2160) { imageStore(dstU,c+ivec2(0,1),vec4(uvB.x)); imageStore(dstV,c+ivec2(0,1),vec4(uvB.y)); }
+    }
+}

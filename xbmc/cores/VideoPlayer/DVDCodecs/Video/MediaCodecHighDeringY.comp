@@ -1,0 +1,149 @@
+#version 450
+precision mediump float;
+precision highp int;
+
+layout(local_size_x = 32, local_size_y = 16) in;
+
+layout(binding = 0) uniform mediump sampler2D srcY;
+layout(binding = 1, r16f) uniform writeonly highp image2D dstY;
+
+layout(push_constant) uniform HighDeringPush {
+    int width;
+    int height;
+    float strength;  // default 1.0
+    float param2;
+} pc;
+
+shared mediump float sY[18][35];
+shared mediump float sB[16][33];
+shared mediump float sE[16][33];
+
+void main() {
+    // 32x16 workgroup -> 26x10 output (4-pixel border: 1px smooth + 3px halo envelope for 7x7 mosquito reach)
+    int baseX = int(gl_WorkGroupID.x) * 26;
+    int baseY = int(gl_WorkGroupID.y) * 10;
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    ivec2 maxP = ivec2(pc.width - 1, pc.height - 1);
+
+    // Cooperative 34x18 load (612 texels across 512 threads = 1.195 fetches/thread)
+    uint tid = gl_LocalInvocationID.y * 32u + gl_LocalInvocationID.x;
+    for (uint idx = tid; idx < 612u; idx += 512u) {
+        int ty = int((idx * 1928u) >> 16u);
+        int tx = int(idx) - ty * 34;
+        int sx = clamp(baseX + tx - 4, 0, maxP.x);
+        int sy = clamp(baseY + ty - 4, 0, maxP.y);
+        sY[ty][tx] = texelFetch(srcY, ivec2(sx, sy), 0).r;
+    }
+    barrier();
+
+    // Pass 1 (v4): 3x3 Gaussian-smoothed luma sB cancels high-frequency oscillating mosquito noise
+    // so Pass 1.5 Sobel detects REAL edges only and never mistakes strong mosquito noise for an edge!
+    {
+        int sx1 = lx + 1;
+        int sy1 = ly + 1;
+        sB[ly][lx] = 0.25 * sY[sy1][sx1]
+                   + 0.125 * (sY[sy1 - 1][sx1] + sY[sy1 + 1][sx1] + sY[sy1][sx1 - 1] + sY[sy1][sx1 + 1])
+                   + 0.0625 * (sY[sy1 - 1][sx1 - 1] + sY[sy1 - 1][sx1 + 1] + sY[sy1 + 1][sx1 - 1] + sY[sy1 + 1][sx1 + 1]);
+    }
+    barrier();
+
+    // Pass 1.5: Sobel gradient on smoothed luma sB -> true structural edge map sE
+    {
+        int xL = max(lx - 1, 0), xR = min(lx + 1, 31);
+        int yT = max(ly - 1, 0), yB = min(ly + 1, 15);
+        mediump float tl = sB[yT][xL], t = sB[yT][lx], tr = sB[yT][xR];
+        mediump float l  = sB[ly][xL],                  r  = sB[ly][xR];
+        mediump float bl = sB[yB][xL], b = sB[yB][lx], br = sB[yB][xR];
+        mediump float gx = (tr + 2.0 * r + br) - (tl + 2.0 * l + bl);
+        mediump float gy = (bl + 2.0 * b + br) - (tl + 2.0 * t + tr);
+        sE[ly][lx] = clamp(sqrt(gx * gx + gy * gy) * 0.25, 0.0, 1.0);
+    }
+    barrier();
+
+    // Inner 26x10 output threads (lx in [3..28], ly in [3..12]) -> 3px halo margin inside 32x16 sE!
+    if (lx < 3 || lx > 28 || ly < 3 || ly > 12) {
+        return;
+    }
+    ivec2 p = ivec2(baseX + lx - 3, baseY + ly - 3);
+    if (p.x >= pc.width || p.y >= pc.height) {
+        return;
+    }
+
+    mediump float cY = sY[ly + 1][lx + 1];
+    mediump float selfEdge = sE[ly][lx];
+    if (pc.strength <= 0.0) {
+        highp float cv = cY;
+        imageStore(dstY, p, vec4(cv, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    // Full 7x7 (±3px) max-edge scan in shared memory (0 extra VRAM fetches!)
+    mediump float maxNearEdge = selfEdge;
+    for (int dy = -3; dy <= 3; ++dy) {
+        int ey = ly + dy;
+        mediump float r0 = max(max(sE[ey][lx - 3], sE[ey][lx - 2]), max(sE[ey][lx - 1], sE[ey][lx]));
+        mediump float r1 = max(sE[ey][lx + 1], max(sE[ey][lx + 2], sE[ey][lx + 3]));
+        maxNearEdge = max(maxNearEdge, max(r0, r1));
+    }
+
+    mediump float nearStrongEdge = clamp((maxNearEdge - 0.032) * 12.0, 0.0, 1.0);
+    // Smoothed-edge protection: real anime outlines (selfEdge > ~0.09) stay 100% sharp,
+    // while oscillating mosquito noise around edges has low smoothed selfEdge -> full deringing!
+    mediump float notOnEdgeCore = clamp((maxNearEdge - selfEdge * 1.25) * 10.0, 0.0, 1.0)
+                                * clamp((0.095 - selfEdge) * 15.0, 0.0, 1.0);
+    mediump float ringMask = nearStrongEdge * notOnEdgeCore * clamp(pc.strength, 0.0, 1.0);
+
+    // Bit-exact early-out: skip 7x7 filter on flat areas and edge cores (~75-85% of frame)
+    if (ringMask <= 0.0) {
+        highp float cv = cY;
+        imageStore(dstY, p, vec4(cv, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    // Edge-adaptive sigmaR (11..24/255): zero-SFU quadratic bell weight (strictly 0 outside 2*sigmaR)
+    mediump float sigmaR = clamp(0.045 + maxNearEdge * 0.065, 0.045, 0.095);
+    mediump float invR2 = 0.25 / (sigmaR * sigmaR);
+    const mediump float wSpatRow[4] = float[4](1.0, 0.85, 0.55, 0.28);
+
+    mediump float sumY = 0.0;
+    mediump float sumW = 0.0;
+    mediump float flatSumY = 0.0;
+    mediump float flatSumW = 0.0;
+
+    for (int dy = -3; dy <= 3; ++dy) {
+        int ey = ly + dy;
+        int yy = ey + 1;
+        mediump float wy = wSpatRow[abs(dy)];
+        for (int dx = -3; dx <= 3; ++dx) {
+            int ex = lx + dx;
+            mediump float e = sE[ey][ex];
+            mediump float vY = sY[yy][ex + 1];
+            mediump float dY = vY - cY;
+            mediump float wSpatial = wy * wSpatRow[abs(dx)];
+            mediump float wr = max(1.0 - (dY * dY) * invR2, 0.0);
+            mediump float wRange = wr * wr;
+            mediump float wNonEdge = 1.0 - clamp((e - 0.022) * 15.0, 0.0, 0.98);
+            mediump float wCenter = (dx == 0 && dy == 0) ? 0.35 : 1.0;
+            mediump float w = wSpatial * wCenter * wRange * wNonEdge;
+            sumY += vY * w;
+            sumW += w;
+            if (!(dx == 0 && dy == 0)) {
+                mediump float wClean = clamp((0.028 - e) * 50.0, 0.0, 1.0);
+                mediump float wf = wSpatial * wRange * wClean;
+                flatSumY += vY * wf;
+                flatSumW += wf;
+            }
+        }
+    }
+
+    mediump float filtY = (sumW > 1e-5) ? (sumY / sumW) : cY;
+    mediump float flatConf = clamp(flatSumW * 1.5, 0.0, 1.0);
+    mediump float flatAvgY = (flatSumW > 1e-4) ? (flatSumY / flatSumW) : filtY;
+    mediump float targetY = mix(filtY, flatAvgY, flatConf * 0.90);
+
+    // Safe amplitude cap (±24/255): erases strong mosquito halos while preventing blotches
+    mediump float dYOut = clamp((targetY - cY) * ringMask, -0.095, 0.095);
+    highp float outY = clamp(cY + dYOut, 0.0, 1.0);
+    imageStore(dstY, p, vec4(outY, 0.0, 0.0, 1.0));
+}

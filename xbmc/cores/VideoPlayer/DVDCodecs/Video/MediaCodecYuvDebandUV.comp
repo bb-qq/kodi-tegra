@@ -1,0 +1,96 @@
+#version 450
+precision mediump float;
+precision highp int;
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0) uniform mediump sampler2D srcTex;
+layout(binding = 1, rg16f) uniform writeonly highp image2D dstTex;
+
+layout(push_constant) uniform DebandPush {
+    int width;
+    int height;
+    int maxRadius;     // Y: 15, UV: 8
+    uint frameIndex;
+    float avgThr;      // Y: 1.8/255, UV: 1.8/255
+    float maxThr;      // Y: 3.5/255, UV: 3.5/255
+    float midThr;      // Y: 1.8/255, UV: 1.8/255
+    float strength;    // 1.0 (0.0 disables debanding)
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.width || p.y >= pc.height) {
+        return;
+    }
+
+    mediump vec2 c = texelFetch(srcTex, p, 0).rg;
+    if (pc.strength <= 0.0 || pc.maxRadius < 2) {
+        highp vec2 cv = c;
+        highp vec4 outVec = vec4(cv.x, cv.y, 0.0, 1.0);
+        imageStore(dstTex, p, outVec);
+        return;
+    }
+
+    // Deterministic per-pixel + temporal (64-frame cycle) hash for symmetric 4-tap offset.
+    uint h = uint(p.x) * 374761393u + uint(p.y) * 668265263u + (pc.frameIndex & 63u) * 2654435761u;
+    h ^= h >> 13u;
+    h *= 1274126177u;
+    h ^= h >> 16u;
+    uint h2 = (h ^ (h >> 11u)) * 2246822519u;
+    h2 ^= h2 >> 15u;
+
+    uint span = uint(2 * pc.maxRadius + 1);
+    int dx = int(((h & 0xFFFFu) * span) >> 16u) - pc.maxRadius;
+    int dy = int(((h2 & 0xFFFFu) * span) >> 16u) - pc.maxRadius;
+    if (abs(dx) + abs(dy) < 2) {
+        dx = 2;
+        dy = 1;
+    }
+
+    ivec2 maxP = ivec2(pc.width - 1, pc.height - 1);
+    ivec2 p1 = clamp(p + ivec2(dx, dy), ivec2(0), maxP);
+    ivec2 p2 = clamp(p - ivec2(dx, dy), ivec2(0), maxP);
+    ivec2 p3 = clamp(p + ivec2(-dy, dx), ivec2(0), maxP);
+    ivec2 p4 = clamp(p - ivec2(-dy, dx), ivec2(0), maxP);
+
+    mediump vec2 s1 = texelFetch(srcTex, p1, 0).rg;
+    mediump vec2 s2 = texelFetch(srcTex, p2, 0).rg;
+    mediump vec2 s3 = texelFetch(srcTex, p3, 0).rg;
+    mediump vec2 s4 = texelFetch(srcTex, p4, 0).rg;
+
+    mediump vec2 avg = 0.25 * (s1 + s2 + s3 + s4);
+    mediump vec2 avgDif = abs(c - avg);
+    mediump vec2 maxDif = max(max(abs(c - s1), abs(c - s2)), max(abs(c - s3), abs(c - s4)));
+    mediump vec2 midDif = max(abs(0.5 * (s1 + s2) - c), abs(0.5 * (s3 + s4) - c));
+
+    mediump vec2 wAvg = clamp(1.0 - avgDif * pc.avgThr, 0.0, 1.0);
+    mediump vec2 wMax = clamp(1.0 - maxDif * pc.maxThr, 0.0, 1.0);
+    mediump vec2 wMid = clamp(1.0 - midDif * pc.midThr, 0.0, 1.0);
+    mediump vec2 w = min(wAvg, min(wMax, wMid)) * pc.strength;
+
+    mediump vec2 outVal = mix(c, avg, w);
+
+    // High profile only (signaled by frameIndex bit 31): 540p 4x4 chroma block-boundary Deblock + gentle chroma dering
+    if ((pc.frameIndex & 0x80000000u) != 0u) {
+        mediump vec2 uL = texelFetch(srcTex, clamp(p + ivec2(-1, 0), ivec2(0), maxP), 0).rg;
+        mediump vec2 uR = texelFetch(srcTex, clamp(p + ivec2( 1, 0), ivec2(0), maxP), 0).rg;
+        mediump vec2 uT = texelFetch(srcTex, clamp(p + ivec2( 0,-1), ivec2(0), maxP), 0).rg;
+        mediump vec2 uB = texelFetch(srcTex, clamp(p + ivec2( 0, 1), ivec2(0), maxP), 0).rg;
+        // 8x8 luma block boundaries correspond to 4x4 boundaries in 4:2:0 chroma
+        bool onHBound = ((p.x & 3) == 0) || ((p.x & 3) == 3);
+        bool onVBound = ((p.y & 3) == 0) || ((p.y & 3) == 3);
+        mediump vec2 nbAvg = 0.25 * (uL + uR + uT + uB);
+        mediump vec2 diff = abs(outVal - nbAvg);
+        mediump float maxD = max(diff.x, diff.y);
+        // Stronger smoothing on 4x4 block boundaries, gentle mosquito cleanup inside blocks; protects real chroma edges
+        mediump float thr = (onHBound || onVBound) ? 0.045 : 0.022;
+        mediump float gate = clamp(1.0 - maxD / thr, 0.0, 1.0);
+        mediump float str = (onHBound || onVBound) ? 0.45 : 0.22;
+        outVal = mix(outVal, nbAvg, gate * str);
+    }
+
+    highp vec2 ov = outVal;
+    highp vec4 outVec = vec4(ov.x, ov.y, 0.0, 1.0);
+    imageStore(dstTex, p, outVec);
+}

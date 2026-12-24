@@ -1,0 +1,35 @@
+#version 450
+precision mediump float;
+precision highp int;
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) uniform mediump sampler2D inF1;
+layout(binding = 1) uniform mediump sampler2D inOrigY;
+layout(binding = 2, r16f) uniform writeonly highp image2D outY;
+layout(push_constant) uniform Push { int width; int height; float factor; float pad; } pc;
+shared mediump vec4 s0[16][17];
+void main() {
+    int baseX = int(gl_WorkGroupID.x) * 14;
+    int baseY = int(gl_WorkGroupID.y) * 14;
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    ivec2 maxP = ivec2(pc.width - 1, pc.height - 1);
+    ivec2 sp = clamp(ivec2(baseX + lx - 1, baseY + ly - 1), ivec2(0), maxP);
+    s0[ly][lx] = texelFetch(inF1, sp, 0);
+    barrier();
+    if (lx < 1 || lx > 14 || ly < 1 || ly > 14) return;
+    ivec2 p = ivec2(baseX + lx - 1, baseY + ly - 1);
+    if (p.x >= pc.width || p.y >= pc.height) return;
+    mediump float res = 1.6023607e-04;
+    res += dot(s0[ly + (-1)][lx + (-1)], vec4(-2.5293346e-02, -9.5843961e-03, 6.4268929e-04, -3.7477273e-02));
+    res += dot(s0[ly + (-1)][lx + (0)], vec4(1.6130614e-01, -6.7877170e-04, 3.4634629e-03, -6.2071078e-02));
+    res += dot(s0[ly + (-1)][lx + (1)], vec4(-5.2934095e-02, -1.3330902e-03, -4.2757555e-03, 7.0358538e-03));
+    res += dot(s0[ly + (0)][lx + (-1)], vec4(2.2719750e-02, 5.1190138e-02, 3.3577666e-02, -1.4131307e-02));
+    res += dot(s0[ly + (0)][lx + (0)], vec4(-2.3454103e-01, -2.2337954e-02, 4.8958756e-02, 1.9448598e-01));
+    res += dot(s0[ly + (0)][lx + (1)], vec4(7.0777982e-02, 2.9153551e-03, -1.9630487e-03, -1.2366862e-01));
+    res += dot(s0[ly + (1)][lx + (-1)], vec4(1.1545674e-02, -4.6924256e-02, 8.4104706e-03, 2.5413036e-03));
+    res += dot(s0[ly + (1)][lx + (0)], vec4(5.1628344e-02, 2.5988705e-02, -1.6807368e-01, 6.8451167e-04));
+    res += dot(s0[ly + (1)][lx + (1)], vec4(9.9308509e-03, -1.1440166e-02, 1.0929547e-01, -3.7904880e-03));
+    mediump float orig = texelFetch(inOrigY, p, 0).r;
+    highp float outVal = clamp(orig + pc.factor * res, 0.0, 1.0);
+    imageStore(outY, p, vec4(outVal, 0.0, 0.0, 1.0));
+}

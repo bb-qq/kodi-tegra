@@ -1,0 +1,104 @@
+#version 450
+precision mediump float;
+precision highp int;
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(binding = 0) uniform mediump sampler2D srcTex;
+layout(binding = 1, r16f) uniform writeonly highp image2D dstTex;
+
+layout(push_constant) uniform DebandPush {
+    int width;
+    int height;
+    int maxRadius;     // Y: 15, UV: 8
+    uint frameIndex;
+    float avgThr;      // Y: 1.8/255, UV: 1.8/255
+    float maxThr;      // Y: 3.5/255, UV: 3.5/255
+    float midThr;      // Y: 1.8/255, UV: 1.8/255
+    float strength;    // 1.0 (0.0 disables debanding)
+} pc;
+
+void main() {
+    ivec2 p0 = ivec2(int(gl_GlobalInvocationID.x) * 2, int(gl_GlobalInvocationID.y));
+    if (p0.x >= pc.width || p0.y >= pc.height) {
+        return;
+    }
+
+    ivec2 p1 = ivec2(p0.x + 1, p0.y);
+    bool hasP1 = p1.x < pc.width;
+
+    mediump float c0 = texelFetch(srcTex, p0, 0).r;
+    mediump float c1 = hasP1 ? texelFetch(srcTex, p1, 0).r : c0;
+    if (pc.strength <= 0.0 || pc.maxRadius < 2) {
+        highp float cv0 = c0;
+        highp vec4 outVec0 = vec4(cv0, 0.0, 0.0, 1.0);
+        imageStore(dstTex, p0, outVec0);
+        if (hasP1) {
+            highp float cv1 = c1;
+            highp vec4 outVec1 = vec4(cv1, 0.0, 0.0, 1.0);
+            imageStore(dstTex, p1, outVec1);
+        }
+        return;
+    }
+
+    // Deterministic per-pixel + temporal (64-frame cycle) hash for symmetric 4-tap offset.
+    uint baseHash = uint(p0.y) * 668265263u + (pc.frameIndex & 63u) * 2654435761u;
+    uvec2 h = uvec2(uint(p0.x), uint(p1.x)) * 374761393u + baseHash;
+    h ^= h >> 13u;
+    h *= 1274126177u;
+    h ^= h >> 16u;
+    uvec2 h2 = (h ^ (h >> 11u)) * 2246822519u;
+    h2 ^= h2 >> 15u;
+
+    uint span = uint(2 * pc.maxRadius + 1);
+    ivec2 dx = ivec2(((h & 0xFFFFu) * span) >> 16u) - pc.maxRadius;
+    ivec2 dy = ivec2(((h2 & 0xFFFFu) * span) >> 16u) - pc.maxRadius;
+    if (abs(dx.x) + abs(dy.x) < 2) {
+        dx.x = 2;
+        dy.x = 1;
+    }
+    if (abs(dx.y) + abs(dy.y) < 2) {
+        dx.y = 2;
+        dy.y = 1;
+    }
+
+    ivec2 maxP = ivec2(pc.width - 1, pc.height - 1);
+    ivec2 p0_1 = clamp(p0 + ivec2(dx.x, dy.x), ivec2(0), maxP);
+    ivec2 p0_2 = clamp(p0 - ivec2(dx.x, dy.x), ivec2(0), maxP);
+    ivec2 p0_3 = clamp(p0 + ivec2(-dy.x, dx.x), ivec2(0), maxP);
+    ivec2 p0_4 = clamp(p0 - ivec2(-dy.x, dx.x), ivec2(0), maxP);
+
+    ivec2 p1_1 = clamp(p1 + ivec2(dx.y, dy.y), ivec2(0), maxP);
+    ivec2 p1_2 = clamp(p1 - ivec2(dx.y, dy.y), ivec2(0), maxP);
+    ivec2 p1_3 = clamp(p1 + ivec2(-dy.y, dx.y), ivec2(0), maxP);
+    ivec2 p1_4 = clamp(p1 - ivec2(-dy.y, dx.y), ivec2(0), maxP);
+
+    mediump vec2 c = vec2(c0, c1);
+    mediump vec2 s1 = vec2(texelFetch(srcTex, p0_1, 0).r, texelFetch(srcTex, p1_1, 0).r);
+    mediump vec2 s2 = vec2(texelFetch(srcTex, p0_2, 0).r, texelFetch(srcTex, p1_2, 0).r);
+    mediump vec2 s3 = vec2(texelFetch(srcTex, p0_3, 0).r, texelFetch(srcTex, p1_3, 0).r);
+    mediump vec2 s4 = vec2(texelFetch(srcTex, p0_4, 0).r, texelFetch(srcTex, p1_4, 0).r);
+
+    mediump vec2 avg = 0.25 * (s1 + s2 + s3 + s4);
+    mediump vec2 avgDif = abs(c - avg);
+    mediump vec2 maxDif = max(max(abs(c - s1), abs(c - s2)), max(abs(c - s3), abs(c - s4)));
+    mediump vec2 midDif = max(abs(0.5 * (s1 + s2) - c), abs(0.5 * (s3 + s4) - c));
+    // Angle/gradient-symmetry protection (0 extra fetches): preserves fine lines & highlights while debanding ramps
+    mediump vec2 angDif = max(abs(abs(s1 - c) - abs(s2 - c)), abs(abs(s3 - c) - abs(s4 - c)));
+
+    mediump vec2 wAvg = clamp(1.0 - avgDif * pc.avgThr, 0.0, 1.0);
+    mediump vec2 wMax = clamp(1.0 - maxDif * pc.maxThr, 0.0, 1.0);
+    mediump vec2 wMid = clamp(1.0 - midDif * pc.midThr, 0.0, 1.0);
+    mediump vec2 wAng = clamp(1.0 - angDif * (pc.midThr * 0.75), 0.0, 1.0);
+    mediump vec2 w = min(min(wAvg, wAng), min(wMax, wMid)) * pc.strength;
+
+    mediump vec2 outVal = mix(c, avg, w);
+    highp float ov0 = outVal.x;
+    highp vec4 outVec0 = vec4(ov0, 0.0, 0.0, 1.0);
+    imageStore(dstTex, p0, outVec0);
+    if (hasP1) {
+        highp float ov1 = outVal.y;
+        highp vec4 outVec1 = vec4(ov1, 0.0, 0.0, 1.0);
+        imageStore(dstTex, p1, outVec1);
+    }
+}
