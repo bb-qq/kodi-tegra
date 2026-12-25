@@ -155,9 +155,10 @@ jobs:
           fi
 
           certs=$("$build_tools/apksigner" verify --print-certs "$apk")
-          actual=$(awk '/^Signer #1 certificate SHA-256 digest: / {print $NF}' <<< "$certs")
+          actual=$(awk '/certificate SHA-256 digest:/ {print tolower($NF); exit}' <<< "$certs")
           if [[ "$actual" != "$expected" ]]; then
-            echo 'The APK was signed with an unexpected certificate.' >&2
+            echo "The APK was signed with an unexpected certificate (expected=$expected, actual=${actual:-<empty>})." >&2
+            printf '%s\n' "$certs" >&2
             exit 1
           fi
 
