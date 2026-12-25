@@ -72,6 +72,9 @@ jobs:
           if [[ -n "${KODI_TEGRA_ANDROID_VERSION_CODE:-}" ]]; then
             cmake_args+=" -DKODI_TEGRA_ANDROID_VERSION_CODE=$KODI_TEGRA_ANDROID_VERSION_CODE"
           fi
+          if [[ -n "${KODI_TEGRA_VERSION_SUFFIX:-}" ]]; then
+            cmake_args+=" -DKODI_TEGRA_VERSION_SUFFIX=$KODI_TEGRA_VERSION_SUFFIX"
+          fi
           make -C tools/depends/target/cmakebuildsys \
             BUILD_DIR="$build_dir" CMAKE_EXTRA_ARGUMENTS="$cmake_args"
           make -C "$build_dir" -j"$(nproc)"
@@ -94,6 +97,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     environment: android-release
+    permissions:
+      contents: write
     steps:
       - name: Read the Android version from the tag
         run: |
@@ -108,6 +113,7 @@ jobs:
             exit 1
           fi
           echo "KODI_TEGRA_ANDROID_VERSION_CODE=$version_code" >> "$GITHUB_ENV"
+          echo "KODI_TEGRA_VERSION_SUFFIX=$GITHUB_REF_NAME" >> "$GITHUB_ENV"
 
       - *checkout
       - *toolchain
@@ -160,6 +166,11 @@ jobs:
             echo 'The APK has an unexpected app ID or versionCode.' >&2
             exit 1
           fi
+          package_line=$(grep -m1 '^package: ' <<< "$badging")
+          if [[ "$package_line" != *"versionName='"*"${KODI_TEGRA_VERSION_SUFFIX}'"* ]]; then
+            echo 'The APK versionName does not include the release tag.' >&2
+            exit 1
+          fi
           if ! grep -Eq "^native-code: 'arm64-v8a'[[:space:]]*$" <<< "$badging"; then
             echo 'The APK does not contain exactly the arm64-v8a ABI.' >&2
             exit 1
@@ -177,3 +188,20 @@ jobs:
           name: kodi-${{ github.ref_name }}-arm64-v8a
           path: ${{ runner.temp }}/kodi-tegra-release/
           if-no-files-found: error
+
+      - name: Create or update draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release_dir="$RUNNER_TEMP/kodi-tegra-release"
+          filename="kodi-${GITHUB_REF_NAME}-arm64-v8a.apk"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" \
+              "$release_dir/$filename" "$release_dir/$filename.sha256" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              "$release_dir/$filename" "$release_dir/$filename.sha256" \
+              --title "Kodi Tegra ${GITHUB_REF_NAME#tegra-}" \
+              --generate-notes \
+              --draft
+          fi
