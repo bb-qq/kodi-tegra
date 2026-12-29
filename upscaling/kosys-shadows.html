@@ -27,7 +27,7 @@
       overflow: hidden;
       background: #081019;
       cursor: ew-resize;
-      touch-action: pan-y;
+      touch-action: none;
       user-select: none;
     }
     canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; image-rendering: pixelated; }
@@ -117,6 +117,7 @@
           <button id="center" type="button">Center divider</button>
           <button id="fit" type="button">Fit</button>
           <button id="native" type="button" aria-label="One image pixel per display pixel">1:1</button>
+          <button id="double" type="button">200%</button>
           <output id="zoom-level" aria-label="Image zoom"></output>
         </div>
         <div class="side right">
@@ -138,7 +139,7 @@
     const viewer = byId("viewer"), slider = byId("split"), grip = byId("grip-anchor");
     const left = byId("left"), right = byId("right"), status = byId("status");
     const surface = byId("frame"), context = surface.getContext("2d", {alpha: false});
-    const hint = "Drag or use the arrow keys to compare. Scroll to zoom. Shift-drag or middle-drag to pan.";
+    const hint = "Drag the divider or use arrow keys to compare. Pinch or scroll to zoom. When zoomed in, drag the image with one finger to pan, or use Shift-drag or middle-drag.";
     let revision = 0, gesture = null;
     let selectedImages = null, scheduled = false, zoomFactor = null;
     let view = {x: 0, y: 0, width: 0, height: 0};
@@ -161,6 +162,7 @@
     byId("center").addEventListener("click", () => setSplit(500));
     byId("fit").addEventListener("click", () => setZoom(null));
     byId("native").addEventListener("click", () => setZoom(1));
+    byId("double").addEventListener("click", () => setZoom(2));
 
     async function render() {
       const request = ++revision;
@@ -214,14 +216,18 @@
       context.fillStyle = "#081019";
       context.fillRect(0, 0, width, height);
       if (!selectedImages) return;
-      const scaleX = width / bounds.width, scaleY = height / bounds.height;
+      // Keep the image scale independent of rounding the canvas backing size.
+      const x = Math.round(view.x * devicePixelRatio);
+      const y = Math.round(view.y * devicePixelRatio);
+      const w = Math.round(view.width * devicePixelRatio);
+      const h = Math.round(view.height * devicePixelRatio);
       const split = Math.round(width * Number(slider.value) / 1000);
-      context.drawImage(selectedImages[0], view.x * scaleX, view.y * scaleY, view.width * scaleX, view.height * scaleY);
+      context.drawImage(selectedImages[0], x, y, w, h);
       context.save();
       context.beginPath();
       context.rect(split, 0, width - split, height);
       context.clip();
-      context.drawImage(selectedImages[1], view.x * scaleX, view.y * scaleY, view.width * scaleX, view.height * scaleY);
+      context.drawImage(selectedImages[1], x, y, w, h);
       context.restore();
     }
     function applyView(x, y, width, height) {
@@ -229,17 +235,12 @@
       const clamp = (offset, image, viewport) => image <= viewport ? (viewport - image) / 2
         : Math.max(viewport - image, Math.min(0, offset));
       view = {x: clamp(x, width, bounds.width), y: clamp(y, height, bounds.height), width, height};
-      if (zoomFactor !== null) {
-        const snap = (value, origin) => Math.round((value + origin) * devicePixelRatio) / devicePixelRatio - origin;
-        view.x = snap(view.x, bounds.left);
-        view.y = snap(view.y, bounds.top);
-      }
       requestPaint();
     }
     function fitFactor(bounds) {
       return Math.min(bounds.width * devicePixelRatio / page.width, bounds.height * devicePixelRatio / page.height);
     }
-    function setZoom(factor, point) {
+    function setZoom(factor, point, destination = point) {
       const bounds = viewer.getBoundingClientRect();
       const focus = point ?? {x: bounds.width / 2, y: bounds.height / 2};
       const u = view.width ? (focus.x - view.x) / view.width : .5;
@@ -249,7 +250,8 @@
       const width = page.width * actual / devicePixelRatio;
       const height = page.height * actual / devicePixelRatio;
       byId("zoom-level").value = (actual * 100).toFixed(1) + "%";
-      applyView(focus.x - u * width, focus.y - v * height, width, height);
+      const target = destination ?? focus;
+      applyView(target.x - u * width, target.y - v * height, width, height);
     }
     function move(event) {
       const bounds = viewer.getBoundingClientRect();
@@ -258,28 +260,80 @@
       else
         setSplit((event.clientX - bounds.left) / bounds.width * 1000);
     }
-    viewer.addEventListener("pointerdown", event => {
-      if (!event.isPrimary || (event.button !== 0 && event.button !== 1) || gesture !== null) return;
-      const pan = event.button === 1 || event.shiftKey;
-      if (event.pointerType !== "touch") event.preventDefault();
-      if (!pan) slider.focus({preventScroll: true});
+    const touches = new Map();
+    function limitZoom(factor, fit) {
+      return Math.max(Math.min(1, fit), Math.min(Math.max(fit, 8), factor));
+    }
+    function pinch(bounds) {
+      const [a, b] = touches.values();
+      return {
+        x: (a.clientX + b.clientX) / 2 - bounds.left,
+        y: (a.clientY + b.clientY) / 2 - bounds.top,
+        distance: Math.max(1, Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY))
+      };
+    }
+    function startDrag(event, pan) {
       gesture = {pointer: event.pointerId, pan, startX: event.clientX, startY: event.clientY, x: view.x, y: view.y};
-      viewer.setPointerCapture(event.pointerId);
       viewer.classList.toggle("panning", pan);
+    }
+    viewer.addEventListener("pointerdown", event => {
+      if (event.pointerType === "touch") {
+        if (touches.size >= 2 || (gesture && !touches.size)) return;
+        touches.set(event.pointerId, event);
+        viewer.setPointerCapture(event.pointerId);
+        if (touches.size === 2) {
+          endGesture();
+          return;
+        }
+        const bounds = viewer.getBoundingClientRect();
+        const divider = bounds.left + bounds.width * Number(slider.value) / 1000;
+        const zoomed = view.width > bounds.width + 1 || view.height > bounds.height + 1;
+        // Wait for movement so starting a pinch doesn't reposition the divider.
+        startDrag(event, zoomed && Math.abs(event.clientX - divider) > 32);
+        return;
+      }
+      if (!event.isPrimary || (event.button !== 0 && event.button !== 1) || gesture || touches.size) return;
+      const pan = event.button === 1 || event.shiftKey;
+      event.preventDefault();
+      if (!pan) slider.focus({preventScroll: true});
+      startDrag(event, pan);
+      viewer.setPointerCapture(event.pointerId);
       if (!pan) move(event);
     });
     document.addEventListener("pointermove", event => {
+      if (touches.has(event.pointerId)) {
+        if (touches.size === 2) {
+          const bounds = viewer.getBoundingClientRect();
+          const before = pinch(bounds);
+          touches.set(event.pointerId, event);
+          const after = pinch(bounds);
+          const fit = fitFactor(bounds);
+          const next = (zoomFactor ?? fit) * after.distance / before.distance;
+          setZoom(limitZoom(next, fit), before, after);
+          return;
+        }
+        touches.set(event.pointerId, event);
+      }
       if (event.pointerId !== gesture?.pointer) return;
-      if (event.buttons === 0) endGesture();
+      if (event.buttons === 0) finishPointer(event);
       else move(event);
     });
-    document.addEventListener("pointerup", event => {
-      if (event.pointerId !== gesture?.pointer) return;
-      move(event);
+    function finishPointer(event) {
+      if (touches.delete(event.pointerId)) {
+        if (touches.size) startDrag(touches.values().next().value, true);
+        else endGesture();
+      } else if (event.pointerId === gesture?.pointer) {
+        if (event.type === "pointerup") move(event);
+        endGesture();
+      }
+    }
+    document.addEventListener("pointerup", finishPointer);
+    document.addEventListener("pointercancel", finishPointer);
+    viewer.addEventListener("lostpointercapture", finishPointer);
+    window.addEventListener("blur", () => {
+      touches.clear();
       endGesture();
     });
-    document.addEventListener("pointercancel", event => { if (event.pointerId === gesture?.pointer) endGesture(); });
-    window.addEventListener("blur", endGesture);
     function endGesture() {
       gesture = null;
       viewer.classList.remove("panning");
@@ -288,9 +342,9 @@
       if (!event.deltaY || event.ctrlKey) return;
       event.preventDefault();
       const bounds = viewer.getBoundingClientRect();
-      const fit = fitFactor(bounds), minimum = Math.min(1, fit);
+      const fit = fitFactor(bounds);
       const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? bounds.height : 1);
-      const next = Math.max(minimum, Math.min(Math.max(fit, 8), (zoomFactor ?? fit) * Math.exp(-delta * .002)));
+      const next = limitZoom((zoomFactor ?? fit) * Math.exp(-delta * .002), fit);
       setZoom(next, {x: event.clientX - bounds.left, y: event.clientY - bounds.top});
     }, {passive: false});
     new ResizeObserver(() => setZoom(zoomFactor)).observe(viewer);
